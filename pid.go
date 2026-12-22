@@ -1,0 +1,290 @@
+package goproc
+
+import (
+	"fmt"
+	"math/rand/v2"
+
+	"github.com/gostdlib/base/context"
+	"github.com/gostdlib/base/values/generics/promises"
+
+	"github.com/johnsiilver/goproc/errors"
+	"github.com/johnsiilver/goproc/internal/node"
+	"github.com/johnsiilver/goproc/internal/target"
+	"github.com/johnsiilver/goproc/internal/wire"
+)
+
+// ExitKind is how a process ended.
+type ExitKind = wire.ExitKind
+
+const (
+	// UnknownExit indicates a bug.
+	UnknownExit = wire.UnknownExit
+	// ExitNormal means the function returned nil.
+	ExitNormal = wire.ExitNormal
+	// ExitError means the function returned an error.
+	ExitError = wire.ExitError
+	// ExitPanic means the function panicked.
+	ExitPanic = wire.ExitPanic
+	// ExitStopped means the function returned after it was stopped, be it with Pid.Stop() or because of another process
+	// that it depended on.
+	ExitStopped = wire.ExitStopped
+	// ExitKilled means the function did not return in time after it was stopped, so its OS process was killed.
+	ExitKilled = wire.ExitKilled
+	// ExitAbandoned is like ExitKilled, but for a process in a shared OS process. That cannot be killed, so the function
+	// may still be running. It can no longer be reached.
+	ExitAbandoned = wire.ExitAbandoned
+	// ExitNodeDown means the OS process died.
+	ExitNodeDown = wire.ExitNodeDown
+	// ExitNoProc means the process was gone before it was monitored, so how it ended is not known.
+	ExitNoProc = wire.ExitNoProc
+)
+
+// Exit says how a process ended.
+type Exit struct {
+	// Kind is how it ended.
+	Kind ExitKind
+	// Err has the details. It is nil if Kind is ExitNormal, and an errors.Error otherwise.
+	Err error
+}
+
+// exits returns a channel that receives what wait returns. It is closed without that if ok is false.
+func exits(ctx context.Context, wait func() (exit wire.Exit, ok bool)) <-chan Exit {
+	ch := make(chan Exit, 1)
+	background(
+		ctx,
+		func() {
+			defer close(ch)
+			e, ok := wait()
+			if !ok {
+				return
+			}
+			exit := Exit{Kind: e.Kind}
+			if e.Failed {
+				exit.Err = errors.FromRemote(ctx, e.Err)
+			}
+			ch <- exit
+		},
+	)
+	return ch
+}
+
+// Pid identifies a process that receives messages of type M. It is a plain value, which can be compared and sent to
+// other processes. Its fields are exported so that any codec can encode them, do not set them yourself.
+type Pid[M any] struct {
+	// Func is the name of the function the process runs.
+	Func string
+	// Msg is the type of the messages that the process receives. It is what makes a Pid[M] that was decoded as a Pid of
+	// another type an error to use, also if that type has the same name.
+	Msg target.Type
+	// Node is the ID of the OS process.
+	Node uint64
+	// ID is the ID of the process in its OS process.
+	ID uint64
+}
+
+// Self returns the Pid of the process that this code runs in. ctx must be the Context that its function received, or one
+// made from it. It is an error if that is not a process started with Spawn(), or if its messages are not of type M.
+func Self[M any](ctx context.Context) (Pid[M], error) {
+	a, ok := node.Self(ctx)
+	if !ok {
+		return Pid[M]{}, errBadArgs(ctx, fmt.Errorf("Self() can only be used in a process started with Spawn()"))
+	}
+	pid := pidOf[M](a.Addr())
+	if err := pid.check(ctx); err != nil {
+		return Pid[M]{}, err
+	}
+	return pid, nil
+}
+
+// pidOf returns the Pid of the actor at a. It does not check that it receives messages of type M.
+func pidOf[M any](a wire.Addr) Pid[M] {
+	return Pid[M]{Func: a.Func, Msg: a.Msg, Node: a.Node, ID: a.ID}
+}
+
+func (p Pid[M]) addr() wire.Addr {
+	return wire.Addr{Func: p.Func, Msg: p.Msg, Node: p.Node, ID: p.ID}
+}
+
+// String implements fmt.Stringer.
+func (p Pid[M]) String() string {
+	return p.addr().String()
+}
+
+// check returns an error if the process does not receive messages of type M.
+func (p Pid[M]) check(ctx context.Context) error {
+	if p.Msg.Name == "" || p.ID == 0 {
+		return errBadArgs(ctx, fmt.Errorf("invalid Pid %s", p))
+	}
+	if want := target.TypeFor[M](); p.Msg != want {
+		return errBadArgs(ctx, fmt.Errorf("messages to %s %s", p, target.Mismatch(p.Msg, want)))
+	}
+	return nil
+}
+
+// encode returns what is needed to send m. Free the Buf once it was sent.
+func (p Pid[M]) encode(ctx context.Context, m M) (*Runtime, wire.Buf, error) {
+	r, err := runtimeOf(ctx)
+	if err != nil {
+		return nil, wire.Buf{}, err
+	}
+	if err := p.check(ctx); err != nil {
+		return nil, wire.Buf{}, err
+	}
+	b, err := wire.Encode(r.codec, m)
+	if err != nil {
+		return nil, wire.Buf{}, errCodec(ctx, p.Func, "encode a message", err)
+	}
+	return r, b, nil
+}
+
+// Send puts a message in the mailbox of the process. Like a send on a channel, it blocks while that is full. Two
+// processes that send to each other with full mailboxes will deadlock, unless their ctx ends.
+//
+// Messages from one goroutine arrive in the order they were sent. A nil error means that the message is in the mailbox,
+// not that the process will receive it: it can end before that. If the process does not exist, the error is of type
+// errors.TypeNoProc. If it is of type errors.TypeNodeDown, the OS process died at that moment, possibly because of this
+// message. With that error, or one because ctx ended, the message may or may not have been delivered.
+func (p Pid[M]) Send(ctx context.Context, m M) error {
+	r, b, err := p.encode(ctx, m)
+	if err != nil {
+		return err
+	}
+	defer b.Free()
+	return r.peers.Send(ctx, p.addr(), b.Bytes())
+}
+
+// Ask sends a message and waits for the reply. The message is made by ask, which must put the ReplyTo it receives in
+// there. The process then uses ReplyTo.Send(), or passes it on to another process that does.
+//
+// The returned channel receives exactly one Response and is then closed. It does not have to be read. If the process
+// ends without a reply, the error is of type errors.TypeNoReply. If it stays alive but never replies, only the end of
+// ctx ends the wait.
+func (p Pid[M]) Ask[R any](ctx context.Context, ask func(ReplyTo[R]) M) <-chan promises.Response[R] {
+	out := make(chan promises.Response[R], 1)
+	background(
+		ctx,
+		func() {
+			defer close(out)
+			v, err := p.ask(ctx, ask)
+			out <- promises.Response[R]{V: v, Err: err}
+		},
+	)
+	return out
+}
+
+func (p Pid[M]) ask[R any](ctx context.Context, ask func(ReplyTo[R]) M) (R, error) {
+	var v R
+	id := rand.Uint64N(1<<64-1) + 1 // 0 means no reply is wanted.
+	r, b, err := p.encode(ctx, ask(ReplyTo[R]{Func: p.Func, Node: p.Node, ID: id}))
+	if err != nil {
+		return v, err
+	}
+	reply, err := r.peers.Ask(ctx, p.addr(), b.Bytes(), id)
+	b.Free()
+	if err != nil {
+		return v, err
+	}
+	err = r.codec.Unmarshal(reply.Payload, &v)
+	reply.Release()
+	if err != nil {
+		return v, errCodec(ctx, p.Func, "decode a reply", err)
+	}
+	return v, nil
+}
+
+// Monitor returns a channel that receives how the process ended, once it has. If it is already gone, that is
+// ExitNoProc. If ctx ends first, the channel is closed without receiving anything. If the process had its own OS
+// process, that is gone by then too.
+func (p Pid[M]) Monitor(ctx context.Context) (<-chan Exit, error) {
+	r, err := runtimeOf(ctx)
+	if err != nil {
+		return nil, err
+	}
+	w, err := r.peers.Monitor(ctx, p.addr(), false)
+	switch {
+	case err == nil:
+		return exits(ctx, w.Wait), nil
+	case errors.IsType(err, errors.TypeNoProc) || errors.IsType(err, errors.TypeNodeDown):
+		ch := make(chan Exit, 1)
+		ch <- Exit{Kind: ExitNoProc, Err: err}
+		close(ch)
+		return ch, nil
+	}
+	return nil, err
+}
+
+// Link links the process to the one that this code runs in. If either ends in any other way than ExitNormal, the other
+// is stopped. The cause of its Context is then of type errors.TypeLink. Links cannot be undone. Only a process
+// that was started with Spawn() can use this.
+func (p Pid[M]) Link(ctx context.Context) error {
+	r, err := runtimeOf(ctx)
+	if err != nil {
+		return err
+	}
+	self, ok := node.Self(ctx)
+	if !ok {
+		return errBadArgs(ctx, fmt.Errorf("Link() can only be used in a process started with Spawn()"))
+	}
+	if self.Addr() == p.addr() {
+		return errBadArgs(ctx, fmt.Errorf("a process cannot be linked to itself"))
+	}
+
+	w, err := r.peers.Monitor(self.Context(), p.addr(), false)
+	if err != nil {
+		return err
+	}
+	if err := r.peers.Link(ctx, p.addr(), self.Addr()); err != nil {
+		w.Close()
+		return err
+	}
+	self.Follow(w, p.addr(), wire.RelationLink)
+	return nil
+}
+
+// Stop ends the Context of the process and waits until the process has ended. If that takes longer than the grace
+// period, see WithCancelGrace(), its OS process is killed unless it is shared. It is not an error if the process does
+// not exist. A process cannot wait for its own end, it should return from its function instead.
+func (p Pid[M]) Stop(ctx context.Context) error {
+	r, err := runtimeOf(ctx)
+	if err != nil {
+		return err
+	}
+	if self, ok := node.Self(ctx); ok && self.Addr() == p.addr() {
+		return errBadArgs(ctx, fmt.Errorf("a process cannot stop itself"))
+	}
+	return r.peers.Stop(ctx, p.addr())
+}
+
+// ReplyTo says where to send the reply to a message. Make it a field of the message and send that with Pid.Ask(). Its
+// fields are exported so that any codec can encode them, do not set them yourself.
+type ReplyTo[R any] struct {
+	// Func is the name of the function that the process which was asked runs.
+	Func string
+	// Node is the ID of the OS process of the process which was asked.
+	Node uint64
+	// ID identifies the question.
+	ID uint64
+}
+
+// Valid reports if somebody asked for a reply. It is false for the zero value.
+func (r ReplyTo[R]) Valid() bool {
+	return r.ID != 0
+}
+
+// Send sends the reply. It works in any process, but only for as long as the one that was asked is alive. It is an error
+// of type errors.TypeNoReply if this was already replied to, or if whoever asked no longer waits for it.
+func (r ReplyTo[R]) Send(ctx context.Context, v R) error {
+	rt, err := runtimeOf(ctx)
+	if err != nil {
+		return err
+	}
+	if !r.Valid() {
+		return errBadArgs(ctx, fmt.Errorf("invalid ReplyTo"))
+	}
+	b, err := wire.Encode(rt.codec, v)
+	if err != nil {
+		return errCodec(ctx, r.Func, "encode a reply", err)
+	}
+	defer b.Free()
+	return rt.peers.Reply(ctx, r.Node, wire.Answer{ReplyID: r.ID, Payload: b.Bytes()})
+}
