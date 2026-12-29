@@ -4,6 +4,7 @@ import (
 	"log/slog" // Only for slog.Attr, which is what our context package stores attributes as. Logging uses context.Log().
 	"math"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gostdlib/base/context"
 	"go.opentelemetry.io/otel/propagation"
@@ -20,8 +21,12 @@ type Origin struct {
 
 // NewOrigin returns the Origin of ctx.
 func NewOrigin(ctx context.Context) Origin {
-	o := Origin{Trace: map[string]string{}, Attrs: toAttrs(context.Attrs(ctx))}
+	budget := 8 << 10
+	o := Origin{Trace: map[string]string{}, Attrs: toAttrs(context.Attrs(ctx), &budget, 0)}
 	propagation.TraceContext{}.Inject(ctx, propagation.MapCarrier(o.Trace))
+	if len(o.Trace["tracestate"]) > 512 {
+		delete(o.Trace, "tracestate")
+	}
 	return o
 }
 
@@ -50,11 +55,19 @@ type Attr struct {
 	Group []Attr
 }
 
-func toAttrs(attrs []slog.Attr) []Attr {
-	out := make([]Attr, 0, len(attrs))
+func toAttrs(attrs []slog.Attr, budget *int, depth int) []Attr {
+	const overhead = 64 // Space for Gob fields, numbers and container framing.
+	if depth == 8 {
+		return nil
+	}
+	var out []Attr
 	for _, a := range attrs {
+		if *budget < overhead {
+			break
+		}
+		*budget -= overhead
 		v := a.Value.Resolve()
-		w := Attr{Key: a.Key, Kind: v.Kind()}
+		w := Attr{Key: attrText(a.Key, budget), Kind: v.Kind()}
 		switch v.Kind() {
 		case slog.KindBool:
 			if v.Bool() {
@@ -71,14 +84,25 @@ func toAttrs(attrs []slog.Attr) []Attr {
 		case slog.KindTime:
 			w.Time = v.Time()
 		case slog.KindGroup:
-			w.Group = toAttrs(v.Group())
+			w.Group = toAttrs(v.Group(), budget, depth+1)
 		default: // Any other type may not exist in encoded form, so it becomes the text that would be logged.
 			w.Kind = slog.KindString
-			w.Str = v.String()
+			w.Str = attrText(v.String(), budget)
 		}
 		out = append(out, w)
 	}
 	return out
+}
+
+func attrText(s string, budget *int) string {
+	if end := min(*budget, 1024); len(s) > end {
+		for end > 0 && !utf8.RuneStart(s[end]) {
+			end--
+		}
+		s = s[:end]
+	}
+	*budget -= len(s)
+	return s
 }
 
 func fromAttrs(attrs []Attr) []slog.Attr {

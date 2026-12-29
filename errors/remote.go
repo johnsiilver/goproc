@@ -2,16 +2,31 @@ package errors
 
 import (
 	"reflect"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/gostdlib/base/context"
 	"github.com/gostdlib/base/errors"
 )
 
+// boundedText leaves room in wire headers for other fields, including errors from custom taxonomies.
+func boundedText(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	const marker = " [truncated]"
+	end := maxBytes - len(marker)
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end] + marker
+}
+
 // Ident identifies a Category or Type value from any package in a form that can cross a process boundary.
 type Ident struct {
 	// Pkg is the import path of the package that declares the Go type.
 	Pkg string
-	// Name is the name of the Go type.
+	// Name is the name of the Go type, after a "*" for each pointer to it that the value is.
 	Name string
 	// Value is what the Category() or Type() method returned.
 	Value string
@@ -27,9 +42,16 @@ func (i Ident) Type() string {
 	return i.Value
 }
 
+// identOf identifies the type of v. A pointer type has no name or package itself, so it is identified by the type it
+// points to, with a "*" in front of the name for each pointer.
 func identOf(v any, value string) Ident {
 	t := reflect.TypeOf(v)
-	return Ident{Pkg: t.PkgPath(), Name: t.Name(), Value: value}
+	stars := 0
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+		stars++
+	}
+	return Ident{Pkg: t.PkgPath(), Name: strings.Repeat("*", stars) + t.Name(), Value: value}
 }
 
 func catIdent(c errors.Category) Ident {
@@ -63,10 +85,19 @@ type Remote struct {
 }
 
 // ToRemote converts err so it can be sent to another process. If err does not have a Category and Type, it is given
-// CatRemote and TypeFunc. err cannot be nil.
-func ToRemote(err error) Remote {
-	r := Remote{
-		Msg:              err.Error(),
+// CatRemote and TypeFunc. Text longer than 8 KiB is truncated. err cannot be nil.
+func ToRemote(err error) (r Remote) {
+	defer func() {
+		if recover() != nil {
+			r = Remote{
+				Msg:      "error value panicked while converting it for remote delivery",
+				Category: catIdent(CatRemote),
+				Type:     typeIdent(TypeFunc),
+			}
+		}
+	}()
+	r = Remote{
+		Msg:              boundedText(err.Error(), 8<<10),
 		Category:         catIdent(CatRemote),
 		Type:             typeIdent(TypeFunc),
 		Permanent:        Is(err, ErrPermanent),
@@ -76,8 +107,16 @@ func ToRemote(err error) Remote {
 	if e, ok := AsType[Error](err); ok && e.Category != nil {
 		r.Category = catIdent(e.Category)
 		r.Type = typeIdent(e.Type)
+		// If a taxonomy cannot fit, use the generic remote classification rather than sending an incomplete identity.
+		if !r.Category.fits() || !r.Type.fits() {
+			r.Category, r.Type = catIdent(CatRemote), typeIdent(TypeFunc)
+		}
 	}
 	return r
+}
+
+func (i Ident) fits() bool {
+	return len(i.Pkg) <= 1024 && len(i.Name) <= 1024 && len(i.Value) <= 1024
 }
 
 // remoteMsg is the message of a rebuilt error. It unwraps to the sentinels the original error wrapped.

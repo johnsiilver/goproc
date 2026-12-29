@@ -18,19 +18,32 @@ import (
 // one Response and is then closed. It does not have to be read.
 //
 // fn must be a top level function, because another process does not have the variables that a closure captured. I and
-// O cannot contain channels, functions or unsafe.Pointers. They are copied, so changes fn makes to its input are not
-// seen by the caller. If any of this is violated, Response.Err is of type errors.TypeBadArgs.
+// O cannot contain channels, functions or unsafe.Pointers. Go() encodes its input before returning, so the caller may
+// reuse or mutate it afterwards. Changes fn makes to its input are not seen by the caller. If these requirements are
+// violated, Response.Err is of type errors.TypeBadArgs. Each encoded
+// message payload is limited to 64 MiB.
 //
 // ctx must have a Runtime attached, see Attach(). When ctx ends, so does the Context of the function. If the function
 // does not return within the grace period after that, its process is killed. See WithCancelGrace().
 //
 // Response.Err is an errors.Error. If the function returned an error, errors.Is() works on it as it would have in the
 // other process, for any error that has a Category and Type. See the errors package for the others.
-func Go[I, O any](ctx context.Context, fn func(context.Context, I) (O, error), in I) <-chan promises.Response[O] {
+func Go[I, O any](ctx context.Context, fn func(context.Context, I) (O, error), in I, opts ...CallOption) <-chan promises.Response[O] {
 	out := make(chan promises.Response[O], 1)
-	c, err := newCall(ctx, fn)
+	c, err := newCall(ctx, fn, opts)
 	if err != nil {
 		out <- promises.Response[O]{Err: err}
+		close(out)
+		return out
+	}
+	if ctx.Err() != nil {
+		out <- promises.Response[O]{Err: call.Canceled(ctx)}
+		close(out)
+		return out
+	}
+	b, err := wire.Encode(c.rt.codec, in)
+	if err != nil {
+		out <- promises.Response[O]{Err: errCodec(ctx, c.fn.Name, "encode the input", err)}
 		close(out)
 		return out
 	}
@@ -39,22 +52,27 @@ func Go[I, O any](ctx context.Context, fn func(context.Context, I) (O, error), i
 		ctx,
 		func() {
 			defer close(out)
-			out <- c.one(ctx, in)
+			defer func() { b.Free() }()
+			out <- c.one(ctx, &b)
 		},
 	)
 	return out
 }
 
-// Stream runs fn in another process on every value received from in. All values are handled by the same process, one at
-// a time and in order. The returned channel receives one Response for each. fn has the requirements of Go().
+// Stream runs fn in another process on every value received from in, which must not be nil. All values are handled by
+// the same process, one at a time and in order. The returned channel receives one Response for each. fn has the
+// requirements of Go(). Encoded message payloads are limited to 64 MiB.
 //
-// An error returned by the function does not end the stream. If it panics, its process dies or ctx ends, then that is
-// the last Response. The returned channel is closed after the last Response, or when in is closed. After that nothing
+// An error returned by the function, or for an input that cannot be encoded, such as one over the limit, does not end
+// the stream. If the function panics, its process dies or ctx ends, then that is the last Response; once ctx ended, it replaces a Response that was not read yet, if there is no room for both. The returned channel is closed after the last Response, or when in is closed. After that nothing
 // is received from in anymore, so a sender should also watch ctx or the returned channel. The returned channel must be
 // read until it is closed, unless ctx ends.
-func Stream[I, O any](ctx context.Context, fn func(context.Context, I) (O, error), in <-chan I) <-chan promises.Response[O] {
+func Stream[I, O any](ctx context.Context, fn func(context.Context, I) (O, error), in <-chan I, opts ...CallOption) <-chan promises.Response[O] {
 	out := make(chan promises.Response[O], 1)
-	c, err := newCall(ctx, fn)
+	c, err := newCall(ctx, fn, opts)
+	if err == nil && in == nil {
+		err = errBadArgs(ctx, fmt.Errorf("Stream() input channel cannot be nil"))
+	}
 	if err != nil {
 		out <- promises.Response[O]{Err: err}
 		close(out)
@@ -79,12 +97,13 @@ func background(ctx context.Context, fn func()) {
 
 // fnCall is a call of a function in another process.
 type fnCall[I, O any] struct {
-	rt *Runtime
-	fn target.Target
+	rt   *Runtime
+	fn   target.Target
+	jail string
 }
 
 // newCall checks that fn can run in another process with the Runtime in ctx.
-func newCall[I, O any](ctx context.Context, fn func(context.Context, I) (O, error)) (fnCall[I, O], error) {
+func newCall[I, O any](ctx context.Context, fn func(context.Context, I) (O, error), opts []CallOption) (fnCall[I, O], error) {
 	t, err := target.New(fn, reflect.TypeFor[I](), reflect.TypeFor[O]())
 	if err != nil {
 		return fnCall[I, O]{}, errBadArgs(ctx, err)
@@ -93,11 +112,18 @@ func newCall[I, O any](ctx context.Context, fn func(context.Context, I) (O, erro
 	if err != nil {
 		return fnCall[I, O]{}, err
 	}
-	return fnCall[I, O]{rt: rt, fn: t}, nil
+	c := fnCall[I, O]{rt: rt, fn: t}
+	if len(opts) > 0 {
+		c.jail = opts[len(opts)-1].jail
+	}
+	return c, nil
 }
 
-func (c fnCall[I, O]) one(ctx context.Context, in I) promises.Response[O] {
-	s, err := c.start(ctx)
+func (c fnCall[I, O]) one(ctx context.Context, in *wire.Buf) promises.Response[O] {
+	if ctx.Err() != nil {
+		return promises.Response[O]{Err: call.Canceled(ctx)}
+	}
+	s, err := c.start(ctx, false)
 	if err != nil {
 		return promises.Response[O]{Err: err}
 	}
@@ -107,25 +133,39 @@ func (c fnCall[I, O]) one(ctx context.Context, in I) promises.Response[O] {
 	return r
 }
 
-func (c fnCall[I, O]) stream(ctx context.Context, in <-chan I, out chan<- promises.Response[O]) {
-	s, err := c.start(ctx)
-	if err != nil {
-		last(ctx, out, promises.Response[O]{Err: err})
-		return
-	}
-	defer s.Close()
-
+func (c fnCall[I, O]) stream(ctx context.Context, in <-chan I, out chan promises.Response[O]) {
+	var s *call.Session
+	defer func() {
+		if s != nil {
+			s.Close()
+		}
+	}()
 	for {
 		v, res := chans.Get(ctx, in)
 		switch {
-		case res.Closed():
+		case res.Closed() && ctx.Err() == nil:
 			return
 		case res.CanceledOrClosed():
 			last(ctx, out, promises.Response[O]{Err: call.Canceled(ctx)})
 			return
 		}
 
-		r, final := c.do(ctx, s, v)
+		b, err := wire.Encode(c.rt.codec, v)
+		var r promises.Response[O]
+		var final bool
+		if err != nil {
+			r.Err = errCodec(ctx, c.fn.Name, "encode the input", err)
+		} else {
+			if s == nil {
+				s, err = c.start(ctx, true)
+			}
+			if err == nil {
+				r, final = c.do(ctx, s, &b)
+			} else {
+				r.Err, final = err, true
+			}
+			b.Free()
+		}
 		if final {
 			last(ctx, out, r)
 			return
@@ -138,33 +178,32 @@ func (c fnCall[I, O]) stream(ctx context.Context, in <-chan I, out chan<- promis
 }
 
 // last sends the last Response of a stream. Once ctx has ended nobody may be reading, so then it only sends if it can
-// do so right away.
-func last[O any](ctx context.Context, out chan<- promises.Response[O], r promises.Response[O]) {
-	if !chans.Put(ctx, out, r) {
-		chans.TryPut(out, r)
+// do so right away, in place of a Response that waits to be read: a stream that ends with no error would look as if
+// every input was handled.
+func last[O any](ctx context.Context, out chan promises.Response[O], r promises.Response[O]) {
+	if chans.Put(ctx, out, r) || chans.TryPut(out, r) {
+		return
 	}
+	select {
+	case <-out:
+	default:
+	}
+	chans.TryPut(out, r)
 }
 
-func (c fnCall[I, O]) start(ctx context.Context) (*call.Session, error) {
+func (c fnCall[I, O]) start(ctx context.Context, stream bool) (*call.Session, error) {
 	p := c.rt.peers
-	return call.Start(ctx, call.Args{Leaser: p.Spawner, Router: p.Router, Func: c.fn, CancelGrace: p.CancelGrace, Nested: c.rt.nested})
+	return call.Start(ctx, call.Args{Leaser: p.Spawner, Router: p.Router, Func: c.fn, CancelGrace: p.CancelGrace, Nested: c.rt.nested, Stream: stream, Jail: c.jail})
 }
 
 // do runs the function on one value. If final is true, the session cannot be used anymore.
-func (c fnCall[I, O]) do(ctx context.Context, s *call.Session, in I) (r promises.Response[O], final bool) {
-	b, err := wire.Encode(c.rt.codec, in)
-	if err != nil {
-		return promises.Response[O]{Err: errCodec(ctx, c.fn.Name, "encode the input", err)}, false
-	}
-	result, final, err := s.Do(b.Bytes())
-	b.Free()
+func (c fnCall[I, O]) do(ctx context.Context, s *call.Session, in *wire.Buf) (r promises.Response[O], final bool) {
+	result, final, err := s.Do(in)
 	if err != nil {
 		return promises.Response[O]{Err: err}, final
 	}
 	var out O
-	err = c.rt.codec.Unmarshal(result.Payload, &out)
-	result.Release()
-	if err != nil {
+	if err = wire.Decode(c.rt.codec, result, &out); err != nil {
 		return promises.Response[O]{Err: errCodec(ctx, c.fn.Name, "decode the output", err)}, final
 	}
 	return promises.Response[O]{V: out}, final

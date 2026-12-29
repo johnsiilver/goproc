@@ -4,7 +4,10 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/gostdlib/base/context"
+
 	"github.com/johnsiilver/goproc"
+	"github.com/johnsiilver/goproc/internal/settings"
 )
 
 //go:generate go tool github.com/gostdlib/base/values/generators/stringer -type=Strategy -linecomment
@@ -25,7 +28,7 @@ const (
 
 //go:generate go tool github.com/gostdlib/base/values/generators/stringer -type=Restart -linecomment
 
-// Restart says when to restart a child.
+// Restart says when a child's exit triggers its own restart. A group restart can also restart a running sibling.
 type Restart uint8
 
 const (
@@ -33,9 +36,12 @@ const (
 	UnknownRestart Restart = 0 // Unknown
 	// Always restarts the child however it ended.
 	Always Restart = 1 // Always
-	// OnFailure restarts the child unless its function returned nil.
+	// OnFailure restarts the child unless its function returned nil on its own (goproc.ExitNormal). One that was stopped,
+	// such as with Pid.Stop(), is restarted, whatever its function returned.
 	OnFailure Restart = 2 // OnFailure
-	// Never does not restart the child.
+	// Never does not restart the child because of its own exit. A group strategy can still stop and replace it, also if
+	// its function panics as it is stopped. If its OS process dies instead, as with os.Exit() or because it was frozen
+	// and had to be killed, that cannot be told from it having ended on its own just before, so it is not replaced.
 	Never Restart = 3 // Never
 )
 
@@ -47,6 +53,9 @@ type options struct {
 	MaxRestarts int
 	// Period is the time in which MaxRestarts applies. Default is 5 seconds.
 	Period time.Duration
+	// TreeTimeout is how long to wait for the descendants of a child that ended to end as well. Zero asks for
+	// treeTimeout() to work it out from the Runtime.
+	TreeTimeout time.Duration
 }
 
 func (o options) defaults() options {
@@ -57,7 +66,7 @@ func (o options) defaults() options {
 }
 
 // Option configures Start. Options are applied in order, so later options override earlier ones. All options are
-// optional; zero values ask for defaults.
+// optional: one that is left out keeps its default. What an option is given is used as is, see each.
 type Option func(options) (options, error)
 
 // WithStrategy sets which children to restart when one of them ends. Default is OneForOne.
@@ -80,6 +89,20 @@ func WithLimit(restarts int, period time.Duration) Option {
 		}
 		o.MaxRestarts = restarts
 		o.Period = period
+		return o, nil
+	}
+}
+
+// WithTreeTimeout sets how long to wait for the descendants of a child that ended, see goproc.WithOwner(), to end as well
+// before it is restarted or the supervisor shuts down. If they do not, the supervisor stops with an error matching
+// errors.TypeStopped, as a restarted child could find their names taken. Default is the longest that the Runtime can take
+// to kill them, twice its CancelGrace and its StartTimeout (see goproc.WithOwner()), and at least 1 minute.
+func WithTreeTimeout(d time.Duration) Option {
+	return func(o options) (options, error) {
+		if d <= 0 {
+			return o, fmt.Errorf("WithTreeTimeout(%v): must be more than 0", d)
+		}
+		o.TreeTimeout = d
 		return o, nil
 	}
 }
@@ -110,7 +133,7 @@ func (o childOptions) defaults() childOptions {
 }
 
 // ChildOption configures NewChild. Options are applied in order, so later options override earlier ones. All options are
-// optional; zero values ask for defaults.
+// optional: one that is left out keeps its default. What an option is given is used as is, see each.
 type ChildOption func(childOptions) (childOptions, error)
 
 // WithRestart sets when to restart the child. Default is Always.
@@ -143,4 +166,18 @@ func resolveChildOptions(opts []ChildOption) (childOptions, error) {
 		}
 	}
 	return o, nil
+}
+
+// treeTimeout returns how long to wait for the descendants of a child that ended: o.TreeTimeout if it was set, else
+// the longest that the Runtime of ctx takes to kill them. A child has the grace to end, and then those it owns have it,
+// and the start timeout, before they are killed.
+func treeTimeout(ctx context.Context, o options) time.Duration {
+	if o.TreeTimeout != 0 {
+		return o.TreeTimeout
+	}
+	grace, start, ok := settings.Timeouts(ctx)
+	if !ok {
+		return time.Minute
+	}
+	return max(time.Minute, 2*grace+start)
 }

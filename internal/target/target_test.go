@@ -67,6 +67,7 @@ func TestNew(t *testing.T) {
 		{name: "Error: function made with reflect.MakeFunc", fn: made, wantErr: true},
 		{name: "Error: method value made with reflect", fn: reflect.ValueOf(adder(1)).Method(0).Interface(), wantErr: true},
 		{name: "Error: type that cannot be sent", fn: double, types: []reflect.Type{reflect.TypeFor[chan int]()}, wantErr: true},
+		{name: "Error: top-level interface type", fn: double, types: []reflect.Type{reflect.TypeFor[any]()}, wantErr: true},
 		{name: "Error: generic function made inside a generic function", fn: inside[order](), wantErr: true},
 	}
 
@@ -114,6 +115,9 @@ func TestFunc(t *testing.T) {
 		{name: "Error: place without a function", change: func(t Target) Target { t.Code = 1 << 60; return t }, wantErr: true},
 		{name: "Error: other type", change: func(t Target) Target { t.Type.Name = other.Type.Name; return t }, wantErr: true},
 		{name: "Error: place of another type", change: func(t Target) Target { t.Type.Data = other.Type.Data; return t }, wantErr: true},
+		// What is at Type.Data is only read as a type description once it is known to be one.
+		{name: "Error: place without a type", change: func(t Target) Target { t.Type.Data = 1 << 40; return t }, wantErr: true},
+		{name: "Error: place inside a type", change: func(t Target) Target { t.Type.Data += 8; return t }, wantErr: true},
 	}
 
 	for _, test := range tests {

@@ -3,7 +3,6 @@
 package sock
 
 import (
-	"encoding/gob"
 	"fmt"
 	"net"
 	"os"
@@ -112,7 +111,7 @@ func (l *Listener) Accept() (*Conn, error) {
 			c.Close()
 			continue
 		}
-		return &Conn{c: c, enc: gob.NewEncoder(c), dec: gob.NewDecoder(exactReader{c: c})}, nil
+		return Connected(c), nil
 	}
 }
 
@@ -133,7 +132,8 @@ var dialBackoff = exponential.Must(
 )
 
 // Dial connects to the socket at path. A refused connection is retried, because that is temporary: either the queue of
-// the listener is full, or its process died and the socket is about to be removed. If the socket does not exist, the
+// the listener is full, or its process died and the socket is about to be removed. So is running out of descriptors or
+// memory. If the socket does not exist, the
 // error is fs.ErrNotExist.
 func Dial(ctx context.Context, path string) (*net.UnixConn, error) {
 	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
@@ -149,7 +149,7 @@ func Dial(ctx context.Context, path string) (*net.UnixConn, error) {
 			case err == nil:
 				conn = c.(*net.UnixConn)
 				return nil
-			case errors.Is(err, unix.ECONNREFUSED) || errors.Is(err, unix.EAGAIN):
+			case errors.Is(err, unix.ECONNREFUSED) || errors.Is(err, unix.EAGAIN) || Exhausted(err):
 				return err
 			}
 			return errors.Permanent(err)
@@ -159,4 +159,10 @@ func Dial(ctx context.Context, path string) (*net.UnixConn, error) {
 		return nil, err
 	}
 	return conn, nil
+}
+
+// Exhausted reports if err is from running out of descriptors or kernel memory, which is temporary.
+func Exhausted(err error) bool {
+	return errors.Is(err, unix.EMFILE) || errors.Is(err, unix.ENFILE) || errors.Is(err, unix.ENOBUFS) ||
+		errors.Is(err, unix.ENOMEM)
 }

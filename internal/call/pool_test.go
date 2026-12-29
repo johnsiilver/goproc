@@ -20,12 +20,13 @@ func TestSend(t *testing.T) {
 		name string
 		// first is sent before between runs, and second after it.
 		first, second string
-		firstTimeout  time.Duration
-		between       func(*testing.T, *fakeNode, Peers)
-		wantFirstErr  bool
-		wantSessions  int
-		wantStreams   int
-		wantMsgs      []string
+		// untilSilent ends the first Send once the node received it without answering.
+		untilSilent  bool
+		between      func(*testing.T, *fakeNode, Peers)
+		wantFirstErr bool
+		wantSessions int
+		wantStreams  int
+		wantMsgs     []string
 	}{
 		{
 			name:         "Success: two messages use one stream",
@@ -96,7 +97,7 @@ func TestSend(t *testing.T) {
 		{
 			name:         "Error: no answer before the Context ended, so the stream is not kept",
 			first:        "silent",
-			firstTimeout: 100 * time.Millisecond,
+			untilSilent:  true,
 			second:       "b",
 			between:      nothing,
 			wantFirstErr: true,
@@ -112,11 +113,17 @@ func TestSend(t *testing.T) {
 		f := newFakeNode(t, ctx, dir, 1, testToken)
 		to := wire.Addr{Node: 1, ID: 1}
 
-		timeout := 10 * time.Second
-		if test.firstTimeout != 0 {
-			timeout = test.firstTimeout
+		firstCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		if test.untilSilent {
+			// Ended once the message arrived unanswered, rather than after a time in which it may not have arrived.
+			go func() {
+				select {
+				case <-f.silenced:
+					cancel()
+				case <-firstCtx.Done():
+				}
+			}()
 		}
-		firstCtx, cancel := context.WithTimeout(ctx, timeout)
 		err := p.Send(firstCtx, to, []byte(test.first))
 		cancel()
 		switch {
@@ -243,4 +250,48 @@ func TestClose(t *testing.T) {
 	}
 	f.waitOpen(t, "TestClose: message after", 0)
 	p.Pool.Close() // Must be harmless.
+}
+
+// TestTakeDropsStreamsTheOtherSideEnded checks that a kept stream that the other side ended while it was idle, such as
+// one to an actor that exited, is not used again: a message sent on it would be reported as possibly delivered.
+func TestTakeDropsStreamsTheOtherSideEnded(t *testing.T) {
+	t.Parallel()
+
+	p := NewPool()
+	defer p.Close()
+	ended, endedPeer := streamPair(t)
+	alive, _ := streamPair(t)
+	for _, c := range []*wire.Conn{alive, ended} {
+		l := &link{Conn: c, sess: failedRoute{}}
+		l.bind(t.Context())
+		p.put(1, l)
+	}
+	endedPeer.Close()
+	// Waits for the EOF to arrive, which ends the watch of the stream.
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		p.mu.Lock()
+		seen := false
+		for _, s := range p.streams {
+			seen = seen || s.Conn == ended && len(s.alive) == 1
+		}
+		p.mu.Unlock()
+		if seen {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the end of the stream was not seen")
+		}
+	}
+
+	l, ok := p.take(t.Context(), 1)
+	if !ok || l.Conn != alive {
+		t.Fatalf("take(): got (%v, %t), want the stream whose other side is still there", l, ok)
+	}
+	if _, ok := p.take(t.Context(), 1); ok {
+		t.Errorf("take(): got another stream, want none")
+	}
+	// The stream that was taken still works.
+	if err := l.Send(wire.Ack{}); err != nil {
+		t.Errorf("Send() on the stream that was taken: got err == %v, want nil", err)
+	}
 }

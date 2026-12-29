@@ -14,24 +14,30 @@ Streams to the spawner, which only children open: the original process calls the
 
 	lease     Hello, then Grant back. The lease is held for as long as the stream is open. The caller ends it with
 	          Release, which is not answered unless its Outcome is OutcomeLost: then Released follows, with how the
-	          process exited. The end of the stream without a Release means that the caller died, so the node is killed.
+	          process exited. If the caller dies without releasing, a dedicated node is killed.
 	watch     Hello, then Released back once the node is gone. Its Exit is empty if how it exited is not known.
-	register  Hello, Registration, then Ack back. The caller of Spawn reports a new actor before it lets it run.
-	ended     Hello, Addr, then Ack back. A node reports that an actor ended.
+	register  Hello, Registration, then Ack back. The worker first reserves the address on a pending registration
+	          stream; the caller of Spawn consumes that reservation before it lets the actor run.
+	ended     Hello, Addr, then Ack back. The target worker keeps a draining stream open until it has sent the exit.
 	lookup    Hello, Lookup, then Found back.
+	route     Hello with the destination node, Ack, then a forwarded stream to that node. Used with worker jails.
+	running   Hello with the lease, Ack, then Ack back. The worker holds the stream while the invocation runs, and
+	          sends a final Ack and waits for confirmation before returning the result to the caller.
 
 Streams to a node:
 
 	session   Hello, Open, then any number of Item, each answered by a Result before the next is sent. The caller writes
 	          Hello, Open and the first Item at once. EOF while the node is running the function cancels it. EOF
 	          otherwise ends the session.
-	start     Hello, Start, then Started back. An Ack from the caller then makes the function run, EOF calls it off. If the
-	          caller asked to monitor the actor, Exit follows when that ends.
+	start     Hello, Start, then Started back. An Ack from the caller commits the start, EOF before it calls it off.
+	          The worker confirms the commit with an Ack, followed by a receipt Ack from the caller. The actor runs
+	          even if the receipt is lost. If monitored, Exit follows when the actor ends.
 	deliver   Hello, then any number of Message, each answered by an Ack once it is in the mailbox and before the next is
 	          sent. They can be for different actors. A Message with a ReplyID is the last one: after the Ack, Reply
 	          follows. EOF instead of that means there will be no reply.
 	monitor   Hello, Target, then Ack back. Exit follows when the actor ends. EOF instead of that means the node died.
-	link      Hello, LinkTo, then Ack back.
+	link      Hello, LinkTo, then Ack back when ready. The caller sends an Ack to commit; the worker acknowledges
+	          after installing its side of the link.
 	reply     Hello, Answer, then Ack back once it was passed on to the process that asked. Only used by a process that
 	          does not hold the question: the node that does passes the reply on without a stream.
 */
@@ -66,6 +72,14 @@ const (
 	RoleEnded Role = 5 // Ended
 	// RoleLookup asks the spawner for the actor with a name.
 	RoleLookup Role = 6 // Lookup
+	// RoleRoute forwards a stream through the spawner instead of opening a direct connection.
+	RoleRoute Role = 7 // Route
+	// RoleWaitOwned waits for the registered actors owned by an actor that has ended.
+	RoleWaitOwned Role = 8 // WaitOwned
+	// RoleRunning tracks a worker invocation until it finishes, independently of its caller's lease.
+	RoleRunning Role = 9 // Running
+	// RoleKill kills the dedicated OS process of an actor.
+	RoleKill Role = 10 // Kill
 
 	// RoleSession runs a function on a node.
 	RoleSession Role = 20 // Session
@@ -111,6 +125,8 @@ type Preface struct {
 	NodeID uint64
 	// Exe identifies the executable of the node that sends it.
 	Exe string
+	// JailError reports failed jail setup on a private connection.
+	JailError Ack
 }
 
 // Admission answers a Preface. If the Ack is not Failed, the session starts.
@@ -125,8 +141,24 @@ type Admission struct {
 type Hello struct {
 	// Role says what kind of stream this is.
 	Role Role
-	// NodeID is the ID of the node to watch. Only set for RoleWatch.
+	// NodeID is the ID of the node to watch or route to. Only set for RoleWatch and RoleRoute.
 	NodeID uint64
+	// Routed is the Role of the stream that RoleRoute forwards, whose Hello must say the same.
+	Routed Role
+	// Jail selects the policy for RoleLease. Empty means the default or inherited policy.
+	Jail string
+	// Function identifies a function call lease rather than a lease for spawning an actor.
+	Function bool
+	// Nested identifies a function call made from a worker.
+	Nested bool
+	// Stream leases a node without reserving execution capacity between items.
+	Stream bool
+	// Lease is the lease identifier for RoleRunning.
+	Lease uint64
+	// Drain holds the worker for exit notification after RoleEnded removes the name.
+	Drain bool
+	// ActorOnly waits for the actor itself rather than its descendants on RoleWaitOwned.
+	ActorOnly bool
 }
 
 // Welcome is the configuration that the spawner gives a node when it accepts it.
@@ -141,12 +173,17 @@ type Welcome struct {
 	StartTimeout time.Duration
 	// Codec is the type of the codec that everything is encoded with. Its zero value is the codec.
 	Codec target.Type
+	// Transport is the type of the transport.Mux of sessions between processes. Its zero value is the Mux. The zero Type
+	// selects the default one.
+	Transport target.Type
 }
 
 // Grant answers a request for a lease.
 type Grant struct {
 	// Node is the ID of the node.
 	Node uint64
+	// Lease identifies a shared function lease. Zero means no invocation accounting is needed.
+	Lease uint64
 	// Err is why there is no node. Only valid if Failed is true.
 	Err errors.Remote
 	// Failed is true if no node could be provided.
@@ -163,6 +200,9 @@ type Release struct {
 type Released struct {
 	// Exit describes how the process of the node exited. It is empty if that is not known.
 	Exit string
+	// Failed and Err report why a watch request was refused.
+	Failed bool
+	Err    errors.Remote
 }
 
 // Open starts a session.
@@ -175,6 +215,8 @@ type Open struct {
 	Origin Origin
 	// Nested is true if the caller is itself a node.
 	Nested bool
+	// Lease identifies the shared function lease of this session.
+	Lease uint64
 }
 
 // Item is one input for the function.
@@ -198,4 +240,3 @@ type Result struct {
 
 	received
 }
-

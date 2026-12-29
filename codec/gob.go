@@ -10,6 +10,7 @@ import (
 	"io"
 	"math/bits"
 	"reflect"
+	"slices"
 	"strconv"
 
 	"github.com/gostdlib/base/concurrency/sync"
@@ -39,12 +40,14 @@ What gob writes, read from encoding/gob in GOROOT (encoder.go, decoder.go, type.
 
 So once an Encoder encoded one value of a type, every further value of that type is a single message: its length, the
 type ID and the value. The type ID is the only part that differs between processes. Here, each process primes an
-Encoder for a type by encoding the zero value of the type, and keeps what that wrote (the descriptions and a value). It
-primes a Decoder by feeding it those bytes. To encode, a primed Encoder encodes the value, and what crosses is only
-what follows the type ID. To decode, a primed Decoder is fed a message made of a length, this process's type ID and
-those bytes. A type that holds an interface anywhere is always encoded with a new Encoder and decoded with a new
-Decoder, descriptions included. So is a value whose encoding by a primed Encoder was anything else than exactly one
-message with the expected type ID, which is checked every time.
+Encoder for a type by encoding the zero value of the type, and keeps the descriptions that wrote in front of the value.
+To encode, a primed Encoder encodes the value, and what crosses is only what follows the type ID. To decode, a Decoder
+is fed a message made of a length, this process's type ID and those bytes, after the descriptions the first time. A
+type that holds an interface anywhere is always encoded with a new Encoder and decoded with a new Decoder, descriptions
+included. So is a value whose encoding by a primed Encoder was anything else than exactly one message with the expected
+type ID, which is checked every time, and every value of a type whose methods panicked or failed on its zero value. gob
+describes the types before it encodes a value, so a Decoder for such a type still gets the descriptions, and decodes
+what another process sent without them. The zero value is never decoded.
 
 What Append produces, after the flag byte:
 
@@ -52,8 +55,9 @@ What Append produces, after the flag byte:
 	flagSelf    everything a new Encoder wrote: descriptions and the value
 	flagRaw     the bytes of a []byte, which needs no gob at all
 
-A value of an empty struct, such as struct{}, is no bytes at all: gob refuses those types, but they are the natural way to
-write a function without an input or output.
+A value of an empty struct, such as struct{}, is no bytes at all, as it holds nothing: they are the natural way to write a
+function without an input or output. An empty struct with gob methods of its own (GobEncoder, GobDecoder, BinaryMarshaler
+or BinaryUnmarshaler) is left to gob, which calls them.
 
 The shape is a hash of how gob sees the type (shape()). The decoding process checks it, as a primed Decoder only knows
 its own type, and would decode the bytes of a type of another shape to nonsense where gob, which has the description,
@@ -61,9 +65,10 @@ returns an error.
 */
 
 const (
-	flagPrimed byte = 1
-	flagSelf   byte = 2
-	flagRaw    byte = 3
+	flagPrimed     byte = 1
+	flagSelf       byte = 2
+	flagRaw        byte = 3
+	flagNilPointer byte = 4
 
 	// shapeLen is the length of the shape after flagPrimed.
 	shapeLen = 4
@@ -81,7 +86,11 @@ var (
 	marshalers = []reflect.Type{
 		reflect.TypeFor[gob.GobEncoder](),
 		reflect.TypeFor[encoding.BinaryMarshaler](),
-		reflect.TypeFor[encoding.TextMarshaler](),
+	}
+	// unmarshalers are the interfaces with which a type decodes itself in gob. gob checks them in this order.
+	unmarshalers = []reflect.Type{
+		reflect.TypeFor[gob.GobDecoder](),
+		reflect.TypeFor[encoding.BinaryUnmarshaler](),
 	}
 )
 
@@ -97,12 +106,18 @@ func appendGob(dst []byte, v any) ([]byte, error) {
 		dst = append(dst, flagRaw)
 		return append(dst, v.([]byte)...), nil
 	case t.Kind() == reflect.Pointer && reflect.ValueOf(v).IsNil():
-		// gob panics on these.
-		return dst, fmt.Errorf("gob: cannot encode nil pointer of type %s", t)
+		if err := kindOf(t).err; err != nil {
+			return dst, err
+		}
+		dst = append(dst, flagNilPointer)
+		return binary.LittleEndian.AppendUint32(dst, shape(t)), nil
 	}
 
 	k := kindOf(t)
-	if k.self {
+	if k.err != nil {
+		return dst, k.err
+	}
+	if k.self || k.encoders == nil {
 		return appendSelf(dst, v)
 	}
 	e := k.encoders.Get(context.Background())
@@ -166,9 +181,7 @@ func unmarshalGob(b []byte, v any) error {
 	if len(b) == 0 {
 		return fmt.Errorf("gob: no data to decode into %s: %w", t.Elem(), io.ErrUnexpectedEOF)
 	}
-
-	switch b[0] {
-	case flagRaw:
+	if b[0] == flagRaw {
 		ev := reflect.ValueOf(v).Elem()
 		if ev.Kind() != reflect.Slice || ev.Type().Elem().Kind() != reflect.Uint8 {
 			return fmt.Errorf("gob: cannot decode a []byte into %s", ev.Type())
@@ -176,58 +189,147 @@ func unmarshalGob(b []byte, v any) error {
 		// gob reuses the array of the destination if it is large enough, and leaves a nil one nil for no bytes.
 		ev.SetBytes(append(ev.Bytes()[:0], b[1:]...))
 		return nil
+	}
+	k := kindOf(t.Elem())
+	if k.err != nil {
+		return k.err
+	}
+
+	switch b[0] {
+	case flagNilPointer:
+		if len(b) != 1+shapeLen {
+			return fmt.Errorf("gob: invalid nil pointer encoding")
+		}
+		ev := reflect.ValueOf(v).Elem()
+		if ev.Kind() != reflect.Pointer || binary.LittleEndian.Uint32(b[1:]) != shape(ev.Type()) {
+			return fmt.Errorf("gob: cannot decode a nil pointer into %s", ev.Type())
+		}
+		ev.SetZero()
+		return nil
 	case flagSelf:
+		if err := checkGob(b[1:], t.Elem()); err != nil {
+			return err
+		}
 		in := &feed{}
 		in.reset(nil, b[1:])
 		return gob.NewDecoder(in).Decode(v)
 	case flagPrimed:
-		return unmarshalPrimed(b, t.Elem(), v)
+		return unmarshalPrimed(b, t.Elem(), k, v)
 	}
 	return fmt.Errorf("gob: the data was not encoded by codec.Gob (flag %d)", b[0])
 }
 
-func unmarshalPrimed(b []byte, t reflect.Type, v any) error {
+// unmarshalPrimed decodes b, which has flagPrimed, into v, which points to a t of kind k.
+func unmarshalPrimed(b []byte, t reflect.Type, k *kind, v any) error {
 	if len(b) < primedHead {
 		return fmt.Errorf("gob: no data to decode into %s: %w", t, io.ErrUnexpectedEOF)
 	}
-	k := kindOf(t)
 	if shape := binary.LittleEndian.Uint32(b[1:primedHead]); k.self || shape != k.shape {
 		return fmt.Errorf("gob: cannot decode into %s, the value was encoded from a type of another shape", t)
 	}
-	d := k.decoders.Get(context.Background())
-	if d == nil {
-		return fmt.Errorf("gob: could not prepare a decoder for %s", t)
-	}
 	body := b[primedHead:]
-	d.in.resetMessage(k.id, body)
+	if err := checkPrimed(k.wires, k.id, body, t); err != nil {
+		return err
+	}
+	d := k.decoders.Get(context.Background())
+	var descs []byte
+	if !d.described {
+		descs = k.descs
+	}
+	d.in.resetMessage(descs, k.id, body)
 	if err := d.dec.Decode(v); err != nil {
 		return err // The state of d is not known, so it is dropped.
 	}
+	d.described = true
 	if len(body) <= keepMax {
 		k.decoders.Put(context.Background(), d)
 	}
 	return nil
 }
 
-// isEmptyStruct reports if t is a struct without fields, like struct{}. Gob refuses these, but they are the natural way
-// to write a function that has no input or output.
+// isEmptyStruct reports if t is a struct without fields, like struct{}, that gob would not encode or decode with methods
+// of its own. Its values hold nothing, and are the natural way to write a function that has no input or output.
 func isEmptyStruct(t reflect.Type) bool {
-	return t != nil && t.Kind() == reflect.Struct && t.NumField() == 0
+	if t == nil || t.Kind() != reflect.Struct || t.NumField() != 0 {
+		return false
+	}
+	// The methods of *t include those of t.
+	return reflect.PointerTo(t).NumMethod() == 0 || !implementsAny(t, marshalers) && !implementsAny(t, unmarshalers)
+}
+
+// pointerBase returns what t points to through all its pointers, or ok false for a pointer type that leads back to
+// itself, such as type P *P. It finds those as gob does (type.go validUserType), with a second walker at half the speed.
+func pointerBase(t reflect.Type) (base reflect.Type, ok bool) {
+	slow := t
+	for i := 0; t.Kind() == reflect.Pointer; i++ {
+		t = t.Elem()
+		if t == slow {
+			return nil, false
+		}
+		if i%2 == 1 {
+			slow = slow.Elem()
+		}
+	}
+	return t, true
+}
+
+// recursivePointer returns a recursive pointer type, such as type P *P, that gob meets in t, or nil. gob refuses one
+// that it meets at the top, but never returns from one in a struct field (type.go isSent), and holds the lock of all its
+// types meanwhile. It walks what hasInterface() does, and also fields that are channels or functions, which gob only
+// skips after it followed their pointers.
+func recursivePointer(t reflect.Type) reflect.Type {
+	return walkPointers(t, map[reflect.Type]bool{})
+}
+
+func walkPointers(t reflect.Type, seen map[reflect.Type]bool) reflect.Type {
+	base, ok := pointerBase(t)
+	if !ok {
+		return t
+	}
+	if seen[base] || marshals(base) {
+		return nil
+	}
+	seen[base] = true
+	switch base.Kind() {
+	case reflect.Slice, reflect.Array:
+		return walkPointers(base.Elem(), seen)
+	case reflect.Map:
+		if r := walkPointers(base.Key(), seen); r != nil {
+			return r
+		}
+		return walkPointers(base.Elem(), seen)
+	case reflect.Struct:
+		for i := 0; i < base.NumField(); i++ {
+			if f := base.Field(i); f.IsExported() {
+				if r := walkPointers(f.Type, seen); r != nil {
+					return r
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // kind holds what is needed to encode and decode values of one type without descriptions.
 type kind struct {
-	// self is true if values of the type are always encoded with their descriptions. Nothing below is set then.
+	// err is why gob cannot represent the type. Nothing below is set then.
+	err error
+	// self is true if values of the type are always encoded and decoded with their descriptions. Nothing below is set
+	// then.
 	self bool
 	// shape identifies how gob sees the type, see shape().
 	shape uint32
-	// prime is what an Encoder wrote for the zero value of the type: the descriptions and the value.
-	prime []byte
+	// descs are the messages with which an Encoder of this process describes the type and the types in it.
+	descs []byte
 	// id is the ID of the type in this process, which a value message starts with.
 	id int64
+	// wires are descs, parsed to check values before they are decoded, see checkGob().
+	wires map[int64]*wireDef
 
-	encoders *sync.Pool[*encoder] // Gives nil if priming failed, which it did not for the first one.
-	decoders *sync.Pool[*decoder] // Same.
+	// encoders gives nil if priming failed, which it did not for the first one. It is nil itself if a method panicked
+	// on the zero value: this process then encodes values with their descriptions, which every process decodes.
+	encoders *sync.Pool[*encoder]
+	decoders *sync.Pool[*decoder]
 }
 
 // kinds holds a *kind per reflect.Type.
@@ -243,76 +345,99 @@ func kindOf(t reflect.Type) *kind {
 }
 
 // newKind primes an Encoder and a Decoder for t. If any of that fails, values of t take the self-contained path, which
-// then reports whatever error encoding them has.
+// then reports whatever error encoding them has. A type with a recursive pointer type in it is not given to gob at all.
 func newKind(t reflect.Type) *kind {
+	if r := recursivePointer(t); r != nil {
+		return &kind{err: fmt.Errorf("gob: can't represent recursive pointer type %s", r)}
+	}
 	if hasInterface(t) {
 		return &kind{self: true}
 	}
 	return prime(t)
 }
 
-// prime primes an Encoder and a Decoder for t, which must not hold interfaces, see newKind().
+// prime primes an Encoder for t, which must not hold interfaces, see newKind(), and keeps the descriptions that its
+// Decoders need.
+//
+// The zero value of t is never decoded, and a panic or method error while encoding it falls back to sending values with
+// descriptions: methods of a type may panic or fail on the zero value, which nobody sent. gob describes the types before it encodes the value,
+// so the descriptions are complete then, and a Decoder can still decode values that a process in which encoding the
+// zero value did not panic sent without them.
 func prime(t reflect.Type) *kind {
 	k := &kind{shape: shape(t)}
 
 	e := &encoder{}
 	e.out.priming = true
 	e.enc = gob.NewEncoder(&e.out)
-	if err := e.enc.Encode(zero(t).Interface()); err != nil {
-		return &kind{self: true}
-	}
-	k.prime = e.out.all
-	e.out.priming, e.out.all = false, nil
-	id, ok := lastID(k.prime)
-	if !ok {
-		return &kind{self: true}
-	}
-	k.id = id
-	d, err := k.newDecoder(t)
+	panicked, err := encodeZero(e.enc, t)
 	if err != nil {
+		// A method can fail on the zero value here and not in another process. gob describes the types before it calls
+		// the method, so with those descriptions this process still decodes what the other one sends without them.
+		panicked = true
+	}
+	written := e.out.all
+	e.out.priming, e.out.all = false, nil
+	msgs, ok := messages(written)
+	// Without a panic, the descriptions are followed by the value.
+	defs := msgs
+	if !panicked && len(msgs) > 0 {
+		defs = msgs[:len(msgs)-1]
+	}
+	if !ok || len(msgs) == 0 || slices.ContainsFunc(defs, func(m message) bool { return m.id >= 0 }) {
+		return &kind{self: true}
+	}
+	if panicked {
+		// gob describes the type of the value before the types in it (encoder.go sendActualType). A type without
+		// descriptions is one that gob knows, which has no methods to panic in.
+		k.descs, k.id, e = written, -msgs[0].id, nil
+	} else {
+		last := msgs[len(msgs)-1]
+		if last.id < 0 {
+			return &kind{self: true}
+		}
+		k.descs, k.id = written[:last.start], last.id
+	}
+
+	var perr error
+	if k.wires, perr = parseWires(k.descs); perr != nil {
 		return &kind{self: true}
 	}
 
 	ctx := context.Background()
-	k.encoders = sync.NewPool(ctx, "codec.gob.encoders", func() *encoder { return k.newEncoder(t) })
-	k.decoders = sync.NewPool(
-		ctx,
-		"codec.gob.decoders",
-		func() *decoder {
-			d, err := k.newDecoder(t)
-			if err != nil {
-				return nil
-			}
-			return d
-		},
-	)
-	k.encoders.Put(ctx, e)
-	k.decoders.Put(ctx, d)
+	if e != nil {
+		k.encoders = sync.NewPool(ctx, "codec.gob.encoders", func() *encoder { return k.newEncoder(t) })
+		k.encoders.Put(ctx, e)
+	}
+	k.decoders = sync.NewPool(ctx, "codec.gob.decoders", func() *decoder { return newDecoder() })
 	return k
+}
+
+// encodeZero encodes the zero value of t with enc. panicked is true if that panicked, which gob only recovers from for
+// its own errors.
+func encodeZero(enc *gob.Encoder, t reflect.Type) (panicked bool, err error) {
+	defer func() {
+		if recover() != nil {
+			panicked, err = true, nil
+		}
+	}()
+	return false, enc.Encode(zero(t).Interface())
 }
 
 // newEncoder returns a primed Encoder, or nil if priming failed.
 func (k *kind) newEncoder(t reflect.Type) *encoder {
 	e := &encoder{}
 	e.enc = gob.NewEncoder(&e.out)
-	if err := e.enc.Encode(zero(t).Interface()); err != nil {
+	if panicked, err := encodeZero(e.enc, t); panicked || err != nil {
 		return nil
 	}
 	return e
 }
 
-// newDecoder returns a Decoder primed with k.prime.
-func (k *kind) newDecoder(t reflect.Type) (*decoder, error) {
+// newDecoder returns a Decoder that has not read the descriptions of its kind yet.
+func newDecoder() *decoder {
 	d := &decoder{}
-	d.in.reset(nil, k.prime)
 	d.dec = gob.NewDecoder(&d.in)
-	if err := d.dec.Decode(reflect.New(t).Interface()); err != nil {
-		return nil, err
-	}
-	if d.in.Len() != 0 {
-		return nil, fmt.Errorf("gob: priming a decoder for %s left %d bytes", t, d.in.Len())
-	}
-	return d, nil
+	return d
 }
 
 // zero returns the zero value of t, except that pointers point to the zero value of what they point to: gob cannot
@@ -380,51 +505,47 @@ func (c *capture) value(id int64) (body []byte, start int, ok bool) {
 	return c.p[start:], start, true
 }
 
-// decoder is a primed gob.Decoder and what it reads from. Used by one goroutine at a time.
+// decoder is a gob.Decoder and what it reads from. Used by one goroutine at a time.
 type decoder struct {
 	dec *gob.Decoder
 	in  feed
+	// described is true once dec read the descriptions of its kind, in front of the first value it decoded.
+	described bool
 }
 
-// feed is what a Decoder reads from: a few bytes made here, then a body. It is an io.ByteReader, so that the Decoder
-// does not wrap it in a bufio.Reader, which would read ahead.
+// feed is what a Decoder reads from: descriptions, a few bytes made here, then a body. It is an io.ByteReader, so that
+// the Decoder does not wrap it in a bufio.Reader, which would read ahead.
 type feed struct {
 	scratch [2 * (1 + 8)]byte // A message length and a type ID, each at most 9 bytes in gob.
+	descs   []byte
 	head    []byte
 	body    []byte
 }
 
 // reset makes f read head and then body.
 func (f *feed) reset(head, body []byte) {
-	f.head, f.body = head, body
+	f.descs, f.head, f.body = nil, head, body
 }
 
-// resetMessage makes f read a gob message of a value of type id, whose encoding is body.
-func (f *feed) resetMessage(id int64, body []byte) {
+// resetMessage makes f read descs, and then a gob message of a value of type id, whose encoding is body.
+func (f *feed) resetMessage(descs []byte, id int64, body []byte) {
 	idBytes := appendGobInt(f.scratch[9:9], id)
 	head := appendGobUint(f.scratch[:0], uint64(len(idBytes)+len(body)))
 	head = append(head, idBytes...) // head is at most 9 bytes long, so this copies within scratch.
 	f.reset(head, body)
-}
-
-// Len returns how many bytes are left.
-func (f *feed) Len() int {
-	return len(f.head) + len(f.body)
+	f.descs = descs
 }
 
 // Read implements io.Reader.
 func (f *feed) Read(p []byte) (int, error) {
-	if len(f.head) > 0 {
-		n := copy(p, f.head)
-		f.head = f.head[n:]
-		return n, nil
+	for _, part := range [...]*[]byte{&f.descs, &f.head, &f.body} {
+		if len(*part) > 0 {
+			n := copy(p, *part)
+			*part = (*part)[n:]
+			return n, nil
+		}
 	}
-	if len(f.body) == 0 {
-		return 0, io.EOF
-	}
-	n := copy(p, f.body)
-	f.body = f.body[n:]
-	return n, nil
+	return 0, io.EOF
 }
 
 // ReadByte implements io.ByteReader.
@@ -490,24 +611,38 @@ func gobInt(b []byte) (i int64, n int, ok bool) {
 	return i, n, true
 }
 
-// lastID returns the type ID of the last message in b, which must be a sequence of whole messages.
-func lastID(b []byte) (int64, bool) {
-	var last []byte
-	for len(b) > 0 {
-		n, l, ok := gobUint(b)
-		if !ok || uint64(len(b)-l) < n {
-			return 0, false
+// message is where a gob message starts in a sequence of them, and the type ID it starts with. That is negative for a
+// type definition.
+type message struct {
+	start int
+	id    int64
+}
+
+// messages returns the messages in b. ok is false unless b is a sequence of whole messages.
+func messages(b []byte) (msgs []message, ok bool) {
+	for at := 0; at < len(b); {
+		n, l, ok := gobUint(b[at:])
+		if !ok || uint64(len(b)-at-l) < n {
+			return nil, false
 		}
-		last = b[l : l+int(n)]
-		b = b[l+int(n):]
+		id, _, ok := gobInt(b[at+l : at+l+int(n)])
+		if !ok {
+			return nil, false
+		}
+		msgs = append(msgs, message{start: at, id: id})
+		at += l + int(n)
 	}
-	id, _, ok := gobInt(last)
-	return id, ok && id >= 0
+	return msgs, true
 }
 
 // marshals reports if gob encodes t with one of its methods.
 func marshals(t reflect.Type) bool {
-	for _, m := range marshalers {
+	return implementsAny(t, marshalers)
+}
+
+// implementsAny reports if t or a pointer to it implements one of ifaces.
+func implementsAny(t reflect.Type, ifaces []reflect.Type) bool {
+	for _, m := range ifaces {
 		if t.Implements(m) || reflect.PointerTo(t).Implements(m) {
 			return true
 		}
@@ -559,9 +694,12 @@ func shape(t reflect.Type) uint32 {
 }
 
 func writeShape(w io.Writer, t reflect.Type, seen map[reflect.Type]int) {
-	for t.Kind() == reflect.Pointer {
-		t = t.Elem()
+	base, ok := pointerBase(t)
+	if !ok {
+		io.WriteString(w, "*") // A recursive pointer type, which gob refuses.
+		return
 	}
+	t = base
 	if at, ok := seen[t]; ok {
 		io.WriteString(w, "@"+strconv.Itoa(at)) // A recursive type.
 		return

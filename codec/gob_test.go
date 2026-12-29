@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -77,16 +79,144 @@ type withPoint struct {
 	Q *point
 }
 
+// ref marshals what it points to, so encoding its zero value panics, as it does for many types that are not meant to be
+// zero. Plain gob round trips any other value.
+type ref struct {
+	p *int
+}
+
+func (r ref) GobEncode() ([]byte, error) { return []byte{byte(*r.p)}, nil }
+
+func (r *ref) GobDecode(b []byte) error {
+	if len(b) != 1 {
+		return fmt.Errorf("ref: want 1 byte, got %d", len(b))
+	}
+	r.p = ptr(int(b[0]))
+	return nil
+}
+
+// strict refuses to decode what its zero value encodes to, by panicking.
+type strict struct {
+	N uint8
+}
+
+func (s strict) MarshalBinary() ([]byte, error) {
+	if s.N == 0 {
+		return nil, nil
+	}
+	return []byte{s.N}, nil
+}
+
+func (s *strict) UnmarshalBinary(b []byte) error {
+	s.N = b[0]
+	return nil
+}
+
+// picky panics on its zero value only where pickyZeroPanics is set, as methods can that need state which only some
+// processes set up.
+type picky struct {
+	N uint8
+}
+
+var pickyZeroPanics bool
+
+func (p picky) GobEncode() ([]byte, error) {
+	if pickyZeroPanics && p.N == 0 {
+		panic("picky: zero value")
+	}
+	return []byte{p.N}, nil
+}
+
+func (p *picky) GobDecode(b []byte) error {
+	if len(b) != 1 {
+		return fmt.Errorf("picky: want 1 byte, got %d", len(b))
+	}
+	p.N = b[0]
+	return nil
+}
+
+// choosy fails to encode its zero value only where choosyZeroFails is set, as methods can that need state which only
+// some processes set up.
+type choosy struct {
+	N uint8
+}
+
+var choosyZeroFails bool
+
+func (c choosy) MarshalBinary() ([]byte, error) {
+	if choosyZeroFails && c.N == 0 {
+		return nil, fmt.Errorf("choosy: zero value")
+	}
+	return []byte{c.N}, nil
+}
+
+func (c *choosy) UnmarshalBinary(b []byte) error {
+	if len(b) != 1 {
+		return fmt.Errorf("choosy: want 1 byte, got %d", len(b))
+	}
+	c.N = b[0]
+	return nil
+}
+
+// panicky panics when a value that is not zero is encoded, and when any is decoded.
+type panicky struct {
+	N int
+}
+
+func (p panicky) GobEncode() ([]byte, error) {
+	if p.N != 0 {
+		panic("panicky: GobEncode")
+	}
+	return []byte{0}, nil
+}
+
+func (p *panicky) GobDecode([]byte) error { panic("panicky: GobDecode") }
+
 type holder struct {
 	V any
 }
+
+type textHolder struct {
+	V any
+}
+
+func (textHolder) MarshalText() ([]byte, error) { return []byte("not used by Gob"), nil }
 
 type registered struct {
 	N int
 }
 
+func TestGobTextMarshalerWithInterface(t *testing.T) {
+	in := textHolder{V: registered{N: 42}}
+	enc, out, err := roundTrip(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if flagOf(enc) != flagSelf || !reflect.DeepEqual(out, []any{in, in}) {
+		t.Fatalf("Gob must carry the interface type description; flag=%d, decoded=%v", flagOf(enc), out)
+	}
+}
+
+// box holds interfaces of types that are only described inside the interface values that hold them.
+type box struct {
+	Items []any
+	M     map[string]any
+}
+
+// boxes is registered, but is not a struct, so the walk of a value does not know the types of the fields of a box in it.
+type boxes []box
+
+// holderExtra is a holder with a field that holder does not have, which gob would ignore when it decodes into a holder.
+type holderExtra struct {
+	V     any
+	Extra []any
+}
+
 func init() {
 	gob.Register(registered{})
+	gob.Register(holder{})
+	gob.Register(box{})
+	gob.Register(boxes{})
 }
 
 func bigBytes(n int) []byte {
@@ -199,7 +329,10 @@ func TestGobRoundTrip(t *testing.T) {
 		{name: "Error: channel", in: make(chan int), wantErr: true},
 		{name: "Error: function", in: func() {}, wantErr: true},
 		{name: "Error: struct without exported fields", in: noExported{}, wantErr: true},
-		{name: "Error: nil pointer", in: (*small)(nil), wantErr: true},
+		{name: "Success: nil pointer", in: (*small)(nil), flag: flagNilPointer},
+		{name: "Success: a type that panics on its zero value goes with descriptions", in: ref{p: ptr(7)}, flag: flagSelf, plain: true},
+		{name: "Success: pointer to a type that panics on its zero value", in: &ref{p: ptr(8)}, flag: flagSelf, plain: true},
+		{name: "Success: a type that cannot decode its zero value", in: strict{N: 9}, flag: flagPrimed, plain: true},
 	}
 
 	for _, test := range tests {
@@ -320,6 +453,139 @@ func TestGobUnmarshal(t *testing.T) {
 	}
 }
 
+// TestRecover checks that Append() and Unmarshal() return a panic of a codec as an error, and that the Encoder or
+// Decoder that panicked is not reused.
+func TestRecover(t *testing.T) {
+	t.Parallel()
+
+	dst := []byte("dst")
+	got, err := Append(Gob{}, dst, panicky{N: 1})
+	if err == nil || string(got) != "dst" {
+		t.Errorf("TestRecover: Append(): got (%q, %v), want (\"dst\", a panic)", got, err)
+	}
+	b, err := Append(Gob{}, nil, panicky{})
+	if err != nil || flagOf(b) != flagPrimed {
+		t.Fatalf("TestRecover: Append() after a panic: got (flag %d, %v), want (flag %d, nil)", flagOf(b), err, flagPrimed)
+	}
+	for i := 0; i < 2; i++ {
+		if err := Unmarshal(Gob{}, b, &panicky{}); err == nil {
+			t.Errorf("TestRecover: Unmarshal() %d: got err == nil, want a panic", i)
+		}
+	}
+}
+
+// token has no fields, but gob encodes and decodes it with its methods, so they must run.
+type token struct{}
+
+var tokenDecodes atomic.Int64
+
+func (token) GobEncode() ([]byte, error) { return []byte("token"), nil }
+
+func (*token) GobDecode(b []byte) error {
+	if string(b) != "token" {
+		return fmt.Errorf("token: got %q", b)
+	}
+	tokenDecodes.Add(1)
+	return nil
+}
+
+// refused has no fields and refuses to be encoded.
+type refused struct{}
+
+func (refused) MarshalBinary() ([]byte, error) { return nil, fmt.Errorf("refused: not sent") }
+
+func (*refused) UnmarshalBinary([]byte) error { return nil }
+
+// sealed has no fields and refuses to be decoded.
+type sealed struct{}
+
+func (sealed) MarshalBinary() ([]byte, error) { return []byte{1}, nil }
+
+func (*sealed) UnmarshalBinary([]byte) error { return fmt.Errorf("sealed: not received") }
+
+// decodeOnly has no fields and only a method to decode itself, so gob encodes it as a struct, and refuses to decode that.
+type decodeOnly struct{}
+
+func (*decodeOnly) GobDecode([]byte) error { return nil }
+
+func TestGobEmptyStructWithMethods(t *testing.T) {
+	t.Parallel()
+
+	before := tokenDecodes.Load()
+	enc, out, err := roundTrip(token{})
+	if err != nil || flagOf(enc) != flagPrimed || len(out) != 2 {
+		t.Fatalf("TestGobEmptyStructWithMethods(token): got (flag %d, %d values, %v), want (flag %d, 2 values, nil)", flagOf(enc), len(out), err, flagPrimed)
+	}
+	if got := tokenDecodes.Load() - before; got != 2 {
+		t.Errorf("TestGobEmptyStructWithMethods(token): GobDecode ran %d times, want 2", got)
+	}
+	if err := (Gob{}).Unmarshal(nil, &token{}); err == nil {
+		t.Errorf("TestGobEmptyStructWithMethods(token): Unmarshal(no bytes): got err == nil, want err != nil")
+	}
+
+	if b, err := (Gob{}).Append(nil, refused{}); err == nil {
+		t.Errorf("TestGobEmptyStructWithMethods(refused): Append(): got (%q, nil), want the MarshalBinary error", b)
+	}
+
+	b, err := (Gob{}).Append(nil, sealed{})
+	if err != nil || len(b) == 0 {
+		t.Fatalf("TestGobEmptyStructWithMethods(sealed): Append(): got (%q, %v), want bytes", b, err)
+	}
+	if err := (Gob{}).Unmarshal(b, &sealed{}); err == nil {
+		t.Errorf("TestGobEmptyStructWithMethods(sealed): Unmarshal(): got err == nil, want the UnmarshalBinary error")
+	}
+
+	b, err = (Gob{}).Append(nil, decodeOnly{})
+	if err != nil || len(b) == 0 {
+		t.Fatalf("TestGobEmptyStructWithMethods(decodeOnly): Append(): got (%q, %v), want bytes", b, err)
+	}
+	if err := (Gob{}).Unmarshal(b, &decodeOnly{}); err == nil {
+		t.Errorf("TestGobEmptyStructWithMethods(decodeOnly): Unmarshal(): got err == nil, want gob's error")
+	}
+}
+
+// Pointer types that point to themselves, which gob refuses.
+type (
+	selfPointer *selfPointer
+	loopA       *loopB
+	loopB       *loopA
+
+	withSelfPointer struct {
+		N int
+		P selfPointer
+	}
+)
+
+// TestGobRecursivePointer checks that recursive pointer types return gob's error instead of never returning.
+func TestGobRecursivePointer(t *testing.T) {
+	t.Parallel()
+
+	var p selfPointer
+	p = &p
+	var a loopA
+	var lb loopB = &a
+	a = &lb
+
+	for _, v := range []any{(selfPointer)(nil), p, &p, (loopA)(nil), a, lb, withSelfPointer{N: 1}, &withSelfPointer{N: 2}} {
+		if b, err := (Gob{}).Append(nil, v); err == nil {
+			t.Errorf("TestGobRecursivePointer: Append(%T): got (%q, nil), want err != nil", v, b)
+		}
+	}
+
+	good, err := (Gob{}).Append(nil, 1)
+	if err != nil {
+		t.Fatalf("TestGobRecursivePointer: Append(int): %v", err)
+	}
+	nilPointer := []byte{flagNilPointer, 0, 0, 0, 0}
+	for _, into := range []any{new(selfPointer), new(loopA), &withSelfPointer{}} {
+		for _, b := range [][]byte{good, nilPointer, {flagSelf}} {
+			if err := (Gob{}).Unmarshal(b, into); err == nil {
+				t.Errorf("TestGobRecursivePointer: Unmarshal(flag %d, %T): got err == nil, want err != nil", flagOf(b), into)
+			}
+		}
+	}
+}
+
 type lateHolder struct {
 	N int
 	V any
@@ -416,6 +682,8 @@ func crossValues() []any {
 		withPoint{P: point{x: 4, y: 5}},
 		holder{V: registered{N: 10}},
 		namedInt(77),
+		picky{N: 11},
+		choosy{N: 12},
 	}
 }
 
@@ -460,6 +728,9 @@ func TestGobCrossProcess(t *testing.T) {
 		if err != nil {
 			t.Fatalf("TestGobCrossProcess: Append(%T): got err == %s, want err == nil", v, err)
 		}
+		if _, ok := v.(picky); ok && flagOf(b) != flagPrimed {
+			t.Fatalf("TestGobCrossProcess: Append(picky): got flag %d, want %d", flagOf(b), flagPrimed)
+		}
 		if err := writeRecord(stdin, b); err != nil {
 			t.Fatalf("TestGobCrossProcess: got err == %s, want err == nil", err)
 		}
@@ -487,6 +758,10 @@ func TestGobCrossProcess(t *testing.T) {
 		if err != nil {
 			t.Fatalf("TestGobCrossProcess(%T): got err == %s, want err == nil", v, err)
 		}
+		// The zero value of picky panics there, so it has no Encoders, and sends descriptions.
+		if _, ok := v.(picky); ok && flagOf(b) != flagSelf {
+			t.Errorf("TestGobCrossProcess(picky): got flag %d from the other process, want %d", flagOf(b), flagSelf)
+		}
 		got := reflect.New(reflect.TypeOf(v))
 		if err := (Gob{}).Unmarshal(b, got.Interface()); err != nil {
 			t.Errorf("TestGobCrossProcess(%T): got err == %s, want err == nil", v, err)
@@ -499,8 +774,11 @@ func TestGobCrossProcess(t *testing.T) {
 }
 
 // crossChild is the other process of TestGobCrossProcess. It decodes each value it receives and sends it back encoded
-// by itself, after the gob type IDs of its kinds.
+// by itself, after the gob type IDs of its kinds. The zero value of picky panics here only, so it decodes what a process
+// that primed picky sent.
 func crossChild() {
+	pickyZeroPanics = true
+	choosyZeroFails = true
 	for _, v := range []any{crossShift1{}, crossShift2{}, crossShift3{}} {
 		kindOf(reflect.TypeOf(v))
 	}
@@ -555,4 +833,204 @@ func readRecord(r io.Reader) ([]byte, error) {
 	b := make([]byte, binary.LittleEndian.Uint32(n[:]))
 	_, err := io.ReadFull(r, b)
 	return b, err
+}
+
+// gobMessages splits a gob stream into its messages, each without its length.
+func gobMessages(t *testing.T, b []byte) [][]byte {
+	t.Helper()
+	var msgs [][]byte
+	for len(b) > 0 {
+		n, w := gobUintForTest(b)
+		if w == 0 || uint64(len(b)-w) < n {
+			t.Fatalf("gobMessages: bad message length in %x", b)
+		}
+		msgs = append(msgs, b[w:w+int(n)])
+		b = b[w+int(n):]
+	}
+	return msgs
+}
+
+func gobUintForTest(b []byte) (uint64, int) {
+	if b[0] <= 0x7f {
+		return uint64(b[0]), 1
+	}
+	n := -int(int8(b[0]))
+	var x uint64
+	for _, c := range b[1 : 1+n] {
+		x = x<<8 | uint64(c)
+	}
+	return x, 1 + n
+}
+
+// gobUintBytes encodes x as gob does.
+func gobUintBytes(x uint64) []byte {
+	if x <= 0x7f {
+		return []byte{byte(x)}
+	}
+	var be [8]byte
+	binary.BigEndian.PutUint64(be[:], x)
+	i := 0
+	for be[i] == 0 {
+		i++
+	}
+	return append([]byte{byte(-(8 - i))}, be[i:]...)
+}
+
+// TestGobRejectsHostileValues checks that values another process crafted to exhaust this one fail with an error: gob
+// would recurse once per level of a recursive type until the stack overflows, which no recover() catches, and would
+// allocate a map for as many entries of a zero sized type as a few bytes claim.
+func TestGobRejectsHostileValues(t *testing.T) {
+	const depth = 3_000_000
+	// A node with Next set at every level: field delta 2 (Next) per level, then the zero delta that ends each struct.
+	deep := append(bytes.Repeat([]byte{2}, depth), make([]byte, depth+1)...)
+
+	k := kindOf(reflect.TypeFor[node]())
+	primed := appendPrimedHead(nil, k.shape)
+	primed = append(primed, deep...)
+
+	var stream bytes.Buffer
+	if err := gob.NewEncoder(&stream).Encode(node{}); err != nil {
+		t.Fatalf("TestGobRejectsHostileValues: Encode(): %s", err)
+	}
+	msgs := gobMessages(t, stream.Bytes())
+	value := msgs[len(msgs)-1]
+	id := value[:len(value)-1] // The zero node is its type ID and the zero delta.
+	self := []byte{flagSelf}
+	self = append(self, stream.Bytes()[:stream.Len()-len(value)-1]...)
+	self = append(self, gobUintBytes(uint64(len(id)+len(deep)))...)
+	self = append(self, id...)
+	self = append(self, deep...)
+
+	tests := []struct {
+		name string
+		b    []byte
+		into func() any
+	}{
+		{name: "deep recursion, primed", b: primed, into: func() any { return &node{} }},
+		{name: "deep recursion, with descriptions", b: self, into: func() any { return &node{} }},
+		{name: "deep recursion, into an interface", b: self, into: func() any { var v any; return &v }},
+	}
+	for _, test := range tests {
+		if err := (Gob{}).Unmarshal(test.b, test.into()); err == nil {
+			t.Errorf("TestGobRejectsHostileValues(%s): got err == nil, want err != nil", test.name)
+		}
+	}
+
+	// A map[int]struct{} that claims 1<<30 entries in 10 bytes.
+	mk := kindOf(reflect.TypeFor[map[int]struct{}]())
+	huge := appendPrimedHead(nil, mk.shape)
+	huge = append(huge, 0)
+	huge = append(huge, gobUintBytes(1<<30)...)
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	var m map[int]struct{}
+	err := (Gob{}).Unmarshal(huge, &m)
+	runtime.ReadMemStats(&after)
+	if err == nil {
+		t.Errorf("TestGobRejectsHostileValues(huge map): got err == nil, want err != nil")
+	}
+	if got := after.TotalAlloc - before.TotalAlloc; got > 16*sizes.MiB {
+		t.Errorf("TestGobRejectsHostileValues(huge map): allocated %d bytes for %d, want at most %d", got, len(huge), 16*sizes.MiB)
+	}
+
+	// Values with descriptions inside nested interfaces still decode.
+	var chain any = box{Items: []any{registered{N: 1}, "s", []int{2}}, M: map[string]any{"b": box{Items: []any{3.5}}}}
+	for i := 0; i < 1_000; i++ {
+		chain = holder{V: chain}
+	}
+	b, err := (Gob{}).Append(nil, holder{V: chain})
+	if err != nil {
+		t.Fatalf("TestGobRejectsHostileValues: Append(chain): %s", err)
+	}
+	var gotChain holder
+	if err := (Gob{}).Unmarshal(b, &gotChain); err != nil || !reflect.DeepEqual(gotChain, holder{V: chain}) {
+		t.Errorf("TestGobRejectsHostileValues(chain): got err == %v, want the chain", err)
+	}
+
+	// Legitimately deep values still decode.
+	var list *node
+	for i := 0; i < 10_000; i++ {
+		list = &node{V: i, Next: list}
+	}
+	b, err = (Gob{}).Append(nil, list)
+	if err != nil {
+		t.Fatalf("TestGobRejectsHostileValues: Append(list): %s", err)
+	}
+	var got *node
+	if err := (Gob{}).Unmarshal(b, &got); err != nil || got == nil || got.V != 9_999 {
+		t.Errorf("TestGobRejectsHostileValues(list): got err == %v, want a decoded list", err)
+	}
+}
+
+// TestGobRefusesIgnoredValues checks that a value is refused where gob would read it differently than the walk that
+// checks it: gob skips an interface value in a field that it ignores by its count, and reads a type even for a nil one.
+func TestGobRefusesIgnoredValues(t *testing.T) {
+	if got, ok := registeredType([]byte("github.com/johnsiilver/goproc/codec.registered")); got != reflect.TypeFor[registered]() || !ok {
+		t.Errorf("TestGobRefusesIgnoredValues: registeredType(registered): got (%v, %t), want (%v, true)", got, ok, reflect.TypeFor[registered]())
+	}
+	if got, ok := registeredType([]byte("not registered")); got != nil || ok {
+		t.Errorf("TestGobRefusesIgnoredValues: registeredType(not registered): got (%v, %t), want (nil, false)", got, ok)
+	}
+
+	for _, test := range []struct {
+		name    string
+		in      holderExtra
+		wantErr bool
+	}{
+		{name: "Success: field the destination does not have", in: holderExtra{V: registered{N: 1}, Extra: []any{registered{N: 2}}}},
+		{name: "Error: nil interface in a field the destination does not have", in: holderExtra{V: registered{N: 1}, Extra: []any{nil}}, wantErr: true},
+		{
+			name:    "Error: descriptions inside an interface in a field the destination does not have",
+			in:      holderExtra{V: registered{N: 1}, Extra: []any{holder{V: box{Items: []any{1.5}}}}},
+			wantErr: true,
+		},
+	} {
+		b, err := (Gob{}).Append(nil, test.in)
+		if err != nil {
+			t.Fatalf("TestGobRefusesIgnoredValues(%s): Append(): %s", test.name, err)
+		}
+		var got holder
+		err = (Gob{}).Unmarshal(b, &got)
+		switch {
+		case err == nil && test.wantErr:
+			t.Errorf("TestGobRefusesIgnoredValues(%s): got err == nil, want err != nil", test.name)
+		case err != nil && !test.wantErr:
+			t.Errorf("TestGobRefusesIgnoredValues(%s): got err == %s, want err == nil", test.name, err)
+		case err == nil && !reflect.DeepEqual(got, holder{V: test.in.V}):
+			t.Errorf("TestGobRefusesIgnoredValues(%s): got %+v, want %+v", test.name, got, holder{V: test.in.V})
+		}
+	}
+
+	tests := []struct {
+		name    string
+		in      holder
+		wantErr bool
+	}{
+		// The walk finds the type registered for a slice, so it decodes what is in it as gob does, rather than
+		// requiring what gob may ignore.
+		{name: "Success: interfaces in a type that is not a struct", in: holder{V: boxes{{Items: []any{registered{N: 1}}}}}},
+		{name: "Success: nil interface in a type that is not a struct", in: holder{V: boxes{{Items: []any{nil}}}}},
+		{
+			name: "Success: descriptions inside an interface in a type that is not a struct",
+			in:   holder{V: boxes{{Items: []any{box{Items: []any{registered{N: 1}}}}}}},
+		},
+	}
+	for _, test := range tests {
+		b, err := (Gob{}).Append(nil, test.in)
+		if err != nil {
+			t.Fatalf("TestGobRefusesIgnoredValues(%s): Append(): %s", test.name, err)
+		}
+		var got holder
+		err = (Gob{}).Unmarshal(b, &got)
+		switch {
+		case err == nil && test.wantErr:
+			t.Errorf("TestGobRefusesIgnoredValues(%s): got err == nil, want err != nil", test.name)
+		case err != nil && !test.wantErr:
+			t.Errorf("TestGobRefusesIgnoredValues(%s): got err == %s, want err == nil", test.name, err)
+		case err == nil && !reflect.DeepEqual(got, test.in):
+			t.Errorf("TestGobRefusesIgnoredValues(%s): got %+v, want %+v", test.name, got, test.in)
+		}
+	}
 }

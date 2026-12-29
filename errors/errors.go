@@ -76,6 +76,8 @@ const (
 	TypeStopped Type = 108 // Stopped
 	// TypeRestartLimit means that a supervisor gave up because its children kept failing.
 	TypeRestartLimit Type = 109 // RestartLimit
+	// TypeMonitor means the actor's termination could not be confirmed.
+	TypeMonitor Type = 110 // Monitor
 
 	// TypeFunc means the user's function returned an error that has no Category/Type of its own.
 	TypeFunc Type = 200 // Func

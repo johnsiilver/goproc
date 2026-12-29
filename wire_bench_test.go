@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/gostdlib/base/context"
+	"github.com/gostdlib/base/values/chans"
 	"github.com/gostdlib/base/values/generics/promises"
 	"github.com/gostdlib/base/values/sizes"
 )
@@ -42,13 +43,7 @@ type echoMsg struct {
 
 // echoActorFn receives messages until it is stopped, and replies with the data of those that ask for it.
 func echoActorFn(ctx context.Context, _ struct{}, mailbox <-chan echoMsg) error {
-	for {
-		var m echoMsg
-		select {
-		case <-ctx.Done():
-			return nil
-		case m = <-mailbox:
-		}
+	for m := range chans.Iter(ctx, mailbox) {
 		if !m.Reply.Valid() {
 			continue
 		}
@@ -56,6 +51,7 @@ func echoActorFn(ctx context.Context, _ struct{}, mailbox <-chan echoMsg) error 
 			return err
 		}
 	}
+	return nil
 }
 
 // benchRuntime returns a Context with a new Runtime attached, which is closed when the benchmark ends.

@@ -24,19 +24,20 @@ func _() {
 	_ = x[TypeLink-107]
 	_ = x[TypeStopped-108]
 	_ = x[TypeRestartLimit-109]
+	_ = x[TypeMonitor-110]
 	_ = x[TypeFunc-200]
 	_ = x[TypePanic-201]
 }
 
 const (
 	_Type_name_0 = "UnknownBadArgsNoMainNoRuntimeCodecCanceled"
-	_Type_name_1 = "SpawnExecutableMismatchNodeDownClosedNoProcNoReplyNameTakenLinkStoppedRestartLimit"
+	_Type_name_1 = "SpawnExecutableMismatchNodeDownClosedNoProcNoReplyNameTakenLinkStoppedRestartLimitMonitor"
 	_Type_name_2 = "FuncPanic"
 )
 
 var (
 	_Type_index_0 = [...]uint8{0, 7, 14, 20, 29, 34, 42}
-	_Type_index_1 = [...]uint8{0, 5, 23, 31, 37, 43, 50, 59, 63, 70, 82}
+	_Type_index_1 = [...]uint8{0, 5, 23, 31, 37, 43, 50, 59, 63, 70, 82, 89}
 	_Type_index_2 = [...]uint8{0, 4, 9}
 )
 
@@ -44,7 +45,7 @@ func (i Type) String() string {
 	switch {
 	case i <= 5:
 		return _Type_name_0[_Type_index_0[i]:_Type_index_0[i+1]]
-	case 100 <= i && i <= 109:
+	case 100 <= i && i <= 110:
 		i -= 100
 		return _Type_name_1[_Type_index_1[i]:_Type_index_1[i+1]]
 	case 200 <= i && i <= 201:

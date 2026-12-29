@@ -4,16 +4,20 @@ import (
 	"fmt"
 	"log/slog" // Only for slog.Attr. See internal/wire/origin.go.
 	"os"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gostdlib/base/concurrency/sync"
 	"github.com/gostdlib/base/context"
+	"github.com/gostdlib/base/values/chans"
 	"github.com/kylelemons/godebug/pretty"
 
 	"github.com/johnsiilver/goproc/codec"
 	"github.com/johnsiilver/goproc/errors"
 	"github.com/johnsiilver/goproc/internal/target"
+	"github.com/johnsiilver/goproc/internal/wire"
 )
 
 // command tells a worker what to do.
@@ -33,14 +37,7 @@ func workerFn(ctx context.Context, arg string, mailbox <-chan command) error {
 		return end(arg)
 	}
 	var numbers []int
-	for {
-		var c command
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case c = <-mailbox:
-		}
-
+	for c := range chans.Iter(ctx, mailbox) {
 		switch {
 		case c.Append != 0:
 			numbers = append(numbers, c.Append)
@@ -78,6 +75,7 @@ func workerFn(ctx context.Context, arg string, mailbox <-chan command) error {
 			return end(c.End)
 		}
 	}
+	return ctx.Err()
 }
 
 func spawnRelated(ctx context.Context, how string) (Pid[command], error) {
@@ -98,6 +96,8 @@ func end(how string) error {
 	switch how {
 	case "error":
 		return fmt.Errorf("failed")
+	case "long error":
+		return fmt.Errorf("%s", strings.Repeat("diagnostic ", 8192))
 	case "panic":
 		panic("failed")
 	case "exit":
@@ -111,6 +111,93 @@ func stubbornFn(ctx context.Context, _ struct{}, mailbox <-chan int) error { sel
 func otherFn(ctx context.Context, _ struct{}, mailbox <-chan int) error {
 	<-ctx.Done()
 	return nil
+}
+
+func panicsWhenStoppedFn(ctx context.Context, _ struct{}, mailbox <-chan int) error {
+	<-ctx.Done()
+	panic("cleaning up after a stop")
+}
+
+func attemptsLinkFn(ctx context.Context, foreign Pid[command], mailbox <-chan ReplyTo[bool]) error {
+	reply, res := chans.Get(ctx, mailbox)
+	if !res.OK() {
+		return ctx.Err()
+	}
+	return reply.Send(ctx, errors.IsType(foreign.Link(ctx), errors.TypeBadArgs))
+}
+
+type panickingActorError struct{}
+
+func (*panickingActorError) Error() string { panic("Error() panicked") }
+
+func panickingActorErrorFn(context.Context, struct{}, <-chan struct{}) error {
+	var err *panickingActorError
+	return err
+}
+
+func TestPanickingActorErrorDoesNotKillSharedWorker(t *testing.T) {
+	t.Parallel()
+
+	ctx, _ := newRuntime(t, WithShared(1))
+	healthy, _, err := SpawnMonitor(ctx, workerFn, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := <-healthy.Ask(ctx, func(r ReplyTo[int]) command { return command{OSPid: r} })
+	if before.Err != nil {
+		t.Fatal(before.Err)
+	}
+
+	_, ended, err := SpawnMonitor(ctx, panickingActorErrorFn, struct{}{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exit := <-ended
+	if exit.Kind != ExitError {
+		t.Fatalf("panicking error actor exit = %s, want Error", exit.Kind)
+	}
+
+	after := <-healthy.Ask(ctx, func(r ReplyTo[int]) command { return command{OSPid: r} })
+	if after.Err != nil {
+		t.Fatal(after.Err)
+	}
+	if after.V != before.V {
+		t.Fatalf("shared worker changed from pid %d to %d after error conversion", before.V, after.V)
+	}
+}
+
+func badArgFn(ctx context.Context, _ badGob, _ <-chan int) error {
+	<-ctx.Done()
+	return nil
+}
+
+// TestProcCodecPanic tests that an argument or message that panics when it is decoded fails with TypeCodec, and that the
+// shared worker keeps running.
+func TestProcCodecPanic(t *testing.T) {
+	t.Parallel()
+
+	ctx, _ := newRuntime(t, WithShared(1))
+	before := <-Go(ctx, pidFn, struct{}{})
+	if before.Err != nil {
+		t.Fatal(before.Err)
+	}
+	if _, err := Spawn(ctx, badArgFn, badGob{}); !errors.IsType(err, errors.TypeCodec) {
+		t.Errorf("TestProcCodecPanic: Spawn(): got err == %v, want TypeCodec", err)
+	}
+	pid, err := Spawn(ctx, sinkFn[badGob], struct{}{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pid.Send(ctx, badGob{}); !errors.IsType(err, errors.TypeCodec) {
+		t.Errorf("TestProcCodecPanic: Send(): got err == %v, want TypeCodec", err)
+	}
+	if err := pid.Stop(ctx); err != nil {
+		t.Errorf("TestProcCodecPanic: Stop(): got err == %v, want nil", err)
+	}
+	after := <-Go(ctx, pidFn, struct{}{})
+	if after.Err != nil || after.V != before.V {
+		t.Errorf("TestProcCodecPanic: shared worker: got (%d, %v), want (%d, nil)", after.V, after.Err, before.V)
+	}
 }
 
 // spawnsFn spawns a worker and returns, which ends its own OS process.
@@ -143,6 +230,23 @@ func isRunning(ctx context.Context, pid Pid[command]) bool {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	return (<-pid.Ask(ctx, osPid)).Err == nil
+}
+
+func TestSharedMonitorReceivesLargeDiagnostic(t *testing.T) {
+	ctx, _ := newRuntime(t, WithShared(1))
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_, ended, err := SpawnMonitor(ctx, workerFn, "long error")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exit, ok := <-ended; !ok || exit.Kind != ExitError || !errors.IsType(exit.Err, errors.TypeFunc) ||
+		!strings.Contains(exit.Err.Error(), "[truncated]") {
+		t.Fatalf("monitor = (%v, %v), want ExitError with a bounded diagnostic", exit, ok)
+	}
+	if result := <-Go(ctx, doubleFn, 21); result.Err != nil || result.V != 42 {
+		t.Fatalf("worker after exit: %+v", result)
+	}
 }
 
 // modes are the ways in which a Runtime can run processes.
@@ -384,6 +488,119 @@ func TestAsk(t *testing.T) {
 	}
 }
 
+func TestAskOrdersDelivery(t *testing.T) {
+	t.Parallel()
+
+	for mode, ctx := range modes(t) {
+		pid := mustSpawn(t, ctx)
+		if err := pid.Send(ctx, command{Append: 1}); err != nil {
+			t.Fatalf("TestAskOrdersDelivery(%s): Send(): %v", mode, err)
+		}
+		built := make(chan struct{})
+		reply := pid.Ask(ctx, func(r ReplyTo[[]int]) command {
+			close(built)
+			return list(r)
+		})
+		if _, _, closed := chans.TryGet(built); !closed {
+			t.Errorf("TestAskOrdersDelivery(%s): Ask returned before building its message", mode)
+		}
+		if err := pid.Send(ctx, command{Append: 2}); err != nil {
+			t.Fatalf("TestAskOrdersDelivery(%s): Send(): %v", mode, err)
+		}
+		if r := <-reply; r.Err != nil || len(r.V) != 1 || r.V[0] != 1 {
+			t.Errorf("TestAskOrdersDelivery(%s): got %+v, want [1]", mode, r)
+		}
+	}
+}
+
+func TestSpawnRejectsOversizedMailbox(t *testing.T) {
+	t.Parallel()
+
+	ctx, _ := newRuntime(t, WithShared(1))
+	healthy := mustSpawn(t, ctx)
+	before := <-healthy.Ask(ctx, osPid)
+	if before.Err != nil {
+		t.Fatal(before.Err)
+	}
+	// This count fits in the message limit, but a buffer of that many commands exceeds the byte limit.
+	_, err := Spawn(ctx, workerFn, "", WithMailbox(1<<24))
+	if !errors.IsType(err, errors.TypeBadArgs) {
+		t.Fatalf("Spawn with oversized mailbox = %v, want BadArgs", err)
+	}
+	if after := <-healthy.Ask(ctx, osPid); after.Err != nil || after.V != before.V {
+		t.Fatalf("existing actor after invalid Spawn: got %+v, want worker PID %d", after, before.V)
+	}
+}
+
+type nestedSpawnExitArgs struct {
+	Name    string
+	Monitor bool
+}
+
+func spawnThenExitFn(ctx context.Context, args nestedSpawnExitArgs) (struct{}, error) {
+	var err error
+	if args.Monitor {
+		_, _, err = SpawnMonitor(ctx, workerFn, "", WithProcName(args.Name))
+	} else {
+		_, err = Spawn(ctx, workerFn, "", WithProcName(args.Name))
+	}
+	if err != nil {
+		return struct{}{}, err
+	}
+	os.Exit(23)
+	return struct{}{}, nil
+}
+
+func TestNestedSpawnSurvivesImmediateCallerExit(t *testing.T) {
+	t.Parallel()
+
+	ctx, _ := newRuntime(t, WithPrewarm(2))
+	for _, args := range []nestedSpawnExitArgs{{Name: "spawn"}, {Name: "spawn-monitor", Monitor: true}} {
+		r := <-Go(ctx, spawnThenExitFn, args)
+		if !errors.IsType(r.Err, errors.TypeNodeDown) || !strings.Contains(r.Err.Error(), "exit status 23") {
+			t.Fatalf("caller exit = %v, want exit status 23 after successful Spawn", r.Err)
+		}
+		pid, err := Lookup[command](ctx, args.Name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r := <-pid.Ask(ctx, osPid); r.Err != nil || r.V == 0 {
+			t.Fatalf("child did not survive its caller: %+v", r)
+		}
+	}
+}
+
+func linkThenExitFn(ctx context.Context, peer Pid[command], _ <-chan command) error {
+	if err := peer.Link(ctx); err != nil {
+		return err
+	}
+	os.Exit(24)
+	return nil
+}
+
+func TestLinkSurvivesImmediateCallerExit(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	_, rt := newRuntime(t)
+	ctx = Attach(ctx, rt)
+	peer, peerExit, err := SpawnMonitor(ctx, workerFn, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, callerExit, err := SpawnMonitor(ctx, linkThenExitFn, peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exit := <-callerExit; exit.Kind != ExitNodeDown || exit.Err == nil || !strings.Contains(exit.Err.Error(), "exit status 24") {
+		t.Fatalf("caller exit = %+v, want exit status 24 after successful Link", exit)
+	}
+	if exit := <-peerExit; exit.Kind != ExitStopped || !errors.IsType(exit.Err, errors.TypeLink) {
+		t.Fatalf("peer exit = %+v, want a stop caused by the link", exit)
+	}
+}
+
 func TestSpawnMonitor(t *testing.T) {
 	t.Parallel()
 
@@ -477,6 +694,7 @@ func TestStop(t *testing.T) {
 		spawn        func(ctx context.Context) (stop func(context.Context) error, ch <-chan Exit, err error)
 		want         ExitKind
 		wantIfShared ExitKind
+		wantPanic    bool // The error says that it panicked.
 	}{
 		{
 			name: "Success: the function returns",
@@ -496,6 +714,17 @@ func TestStop(t *testing.T) {
 			want:         ExitKilled,
 			wantIfShared: ExitAbandoned,
 		},
+		{
+			// It ended because it was stopped, which a supervisor must tell from a panic of its own.
+			name: "Success: the function panics once stopped",
+			spawn: func(ctx context.Context) (func(context.Context) error, <-chan Exit, error) {
+				pid, ch, err := SpawnMonitor(ctx, panicsWhenStoppedFn, struct{}{})
+				return pid.Stop, ch, err
+			},
+			want:         ExitStopped,
+			wantIfShared: ExitStopped,
+			wantPanic:    true,
+		},
 	}
 
 	for _, test := range tests {
@@ -514,8 +743,12 @@ func TestStop(t *testing.T) {
 			if mode == "shared" {
 				want = test.wantIfShared
 			}
-			if got := <-ch; got.Kind != want {
+			got := <-ch
+			if got.Kind != want {
 				t.Errorf("TestStop(%s)(%s): got %v, want %v", test.name, mode, got, want)
+			}
+			if test.wantPanic && !errors.IsType(got.Err, errors.TypePanic) {
+				t.Errorf("TestStop(%s)(%s): got err == %v, want one of type TypePanic", test.name, mode, got.Err)
 			}
 		}
 	}
@@ -722,7 +955,11 @@ func localFn(ctx context.Context, how string) (struct{}, error) {
 				return struct{}{}, err
 			}
 		}
-		got := <-pid.Ask(ctx, list)
+		reply := pid.Ask(ctx, list)
+		if err := pid.Send(ctx, command{Append: 4}); err != nil {
+			return struct{}{}, err
+		}
+		got := <-reply
 		if got.Err != nil {
 			return struct{}{}, got.Err
 		}
@@ -798,5 +1035,62 @@ func TestLocal(t *testing.T) {
 		case r.Err != nil && !test.wantErr:
 			t.Errorf("TestLocal(%s): got err == %s, want err == nil", test.name, r.Err)
 		}
+	}
+}
+
+// linkFirst makes the next linked spawn in this process link to the process it started before it follows it, as a Link()
+// that races with it would.
+var linkFirst atomic.Bool
+
+func init() {
+	testHookLinkedSpawn = func(ctx context.Context, addr wire.Addr) {
+		if linkFirst.CompareAndSwap(true, false) {
+			if err := pidOf[command](addr).Link(ctx); err != nil {
+				panic(err)
+			}
+		}
+	}
+}
+
+func returnsSoonFn(ctx context.Context, d time.Duration, _ <-chan command) error {
+	time.Sleep(d)
+	return nil
+}
+
+// spawnMonitorLinkedRaceFn spawns a linked process while a Link() links them first, and checks that the monitor of
+// SpawnMonitor still reports how it ends.
+func spawnMonitorLinkedRaceFn(ctx context.Context, _ struct{}, _ <-chan command) error {
+	linkFirst.Store(true)
+	_, monitor, err := SpawnMonitor(ctx, returnsSoonFn, 500*time.Millisecond, WithLink())
+	if err != nil {
+		return err
+	}
+	select {
+	case exit, ok := <-monitor:
+		if !ok {
+			return fmt.Errorf("the monitor of a linked spawn closed without how the process ended")
+		}
+		if exit.Kind != ExitNormal {
+			return fmt.Errorf("the monitor of a linked spawn: got %v, want %v", exit.Kind, ExitNormal)
+		}
+		return nil
+	case <-time.After(10 * time.Second):
+		return fmt.Errorf("the monitor of a linked spawn did not report the end of the process")
+	}
+}
+
+func TestSpawnMonitorLinkedWhileLinking(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	_, rt := newRuntime(t)
+	ctx = Attach(ctx, rt)
+	_, exit, err := SpawnMonitor(ctx, spawnMonitorLinkedRaceFn, struct{}{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := <-exit; e.Kind != ExitNormal {
+		t.Fatalf("TestSpawnMonitorLinkedWhileLinking: got %v (%v), want %v", e.Kind, e.Err, ExitNormal)
 	}
 }

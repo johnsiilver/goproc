@@ -1,6 +1,9 @@
 package goproc
 
 import (
+	"fmt"
+	"os"
+	"syscall"
 	"testing"
 	"time"
 
@@ -49,7 +52,7 @@ func TestLease(t *testing.T) {
 		s, err := spawner.New(ctx, args)
 		var l call.Lease
 		if err == nil {
-			l, err = s.Lease(ctx)
+			l, err = s.Lease(ctx, "")
 		}
 		switch {
 		case err == nil && test.wantErr:
@@ -102,7 +105,7 @@ func TestToken(t *testing.T) {
 	}
 	nodeSession := func(token string) func(context.Context) error {
 		return func(ctx context.Context) error {
-			sess, _, err := sock.DialSession(ctx, sock.Node(dir, 1), wire.Preface{Token: token, Role: wire.RolePeer, NodeID: stranger, Exe: exe.ID})
+			sess, _, err := sock.DialSession(ctx, sock.Node(dir, 1), wire.Preface{Token: token, Role: wire.RolePeer, NodeID: stranger, Exe: exe.ID}, nil)
 			if err != nil {
 				return err
 			}
@@ -251,7 +254,7 @@ func newSpawner(t *testing.T, ctx context.Context, shared int) (*spawner.Spawner
 			}
 		},
 	)
-	l, err := s.Lease(ctx)
+	l, err := s.Lease(ctx, "")
 	if err != nil {
 		t.Fatalf("%s: Lease(): got err == %s, want err == nil", t.Name(), err)
 	}
@@ -260,82 +263,18 @@ func newSpawner(t *testing.T, ctx context.Context, shared int) (*spawner.Spawner
 	return s, node
 }
 
-// TestRegister tests the registry of actors that the original process calls directly, without a session.
-func TestRegister(t *testing.T) {
-	t.Parallel()
-
-	ctx := context.Attach(t.Context())
-	s, node := newSpawner(t, ctx, 1)
-	addr := func(id uint64) wire.Addr { return wire.Addr{Func: "f", Msg: target.TypeFor[int](), Node: node, ID: id} }
-
-	tests := []struct {
-		name string
-		// before runs before Register() is called.
-		before  func(t *testing.T)
-		reg     wire.Registration
-		wantErr bool
-	}{
-		{name: "Success: a new actor with a name", before: func(*testing.T) {}, reg: wire.Registration{Addr: addr(1), Name: "a"}},
-		{name: "Success: the same actor again does nothing", before: func(*testing.T) {}, reg: wire.Registration{Addr: addr(1), Name: "a"}},
-		{name: "Success: a new actor without a name", before: func(*testing.T) {}, reg: wire.Registration{Addr: addr(2)}},
-		{name: "Error: another actor with a name that is taken", before: func(*testing.T) {}, reg: wire.Registration{Addr: addr(3), Name: "a"}, wantErr: true},
-		{
-			name:    "Error: an actor on a node that does not exist",
-			before:  func(*testing.T) {},
-			reg:     wire.Registration{Addr: wire.Addr{Func: "f", Msg: target.TypeFor[int](), Node: node + 1000, ID: 4}, Name: "b"},
-			wantErr: true,
-		},
-		{
-			name: "Success: a name that the end of its actor freed",
-			before: func(t *testing.T) {
-				for i := 0; i < 2; i++ { // Forgetting an actor that is gone does nothing.
-					if err := s.Ended(ctx, addr(1)); err != nil {
-						t.Fatalf("TestRegister: Ended(): got err == %s, want err == nil", err)
-					}
-				}
-				if _, ok, _ := s.Lookup(ctx, "a"); ok {
-					t.Fatalf("TestRegister: Lookup() after Ended(): got ok == true, want false")
-				}
-			},
-			reg: wire.Registration{Addr: addr(5), Name: "a"},
-		},
-	}
-
-	for _, test := range tests {
-		test.before(t)
-		err := s.Register(ctx, test.reg)
-		switch {
-		case err == nil && test.wantErr:
-			t.Errorf("TestRegister(%s): got err == nil, want err != nil", test.name)
-			continue
-		case err != nil && !test.wantErr:
-			t.Errorf("TestRegister(%s): got err == %s, want err == nil", test.name, err)
-			continue
-		case err != nil:
-			continue
-		}
-		if test.reg.Name == "" {
-			continue
-		}
-		got, ok, err := s.Lookup(ctx, test.reg.Name)
-		if err != nil || !ok || got != test.reg.Addr {
-			t.Errorf("TestRegister(%s): Lookup(): got (%v, %v, %v), want (%v, true, nil)", test.name, got, ok, err, test.reg.Addr)
-		}
-	}
-}
-
 // TestExited tests the wait for the end of a process that the original process calls directly, without a session.
 func TestExited(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Attach(t.Context())
 	s, _ := newSpawner(t, ctx, 0)
-	killed, err := s.Lease(ctx)
+	killed, err := s.Lease(ctx, "")
 	if err != nil {
 		t.Fatalf("TestExited: Lease(): got err == %s, want err == nil", err)
 	}
 	killed.Release(wire.OutcomeAbandoned) // Kills it.
-	running, err := s.Lease(ctx)
+	running, err := s.Lease(ctx, "")
 	if err != nil {
 		t.Fatalf("TestExited: Lease(): got err == %s, want err == nil", err)
 	}
@@ -370,5 +309,20 @@ func TestExited(t *testing.T) {
 		if (exit != "") != test.wantExit {
 			t.Errorf("TestExited(%s): got exit %q, want it to be known: %v", test.name, exit, test.wantExit)
 		}
+	}
+}
+
+// TestOptionsErrorExhausted checks that New() reports running out of descriptors while resolving its options, as looking
+// up the user of an Identity may, as temporary, of type TypeSpawn, as it does for probes, and other errors as permanent
+// bad arguments.
+func TestOptionsErrorExhausted(t *testing.T) {
+	ctx := context.Background()
+	exhausted := fmt.Errorf("look up jail user %q: %w", "nobody", &os.PathError{Op: "open", Path: "/etc/passwd", Err: syscall.EMFILE})
+	if err := optionsError(ctx, exhausted); errors.Is(err, errors.ErrPermanent) || !errors.IsType(err, errors.TypeSpawn) {
+		t.Errorf("optionsError(%v): got %v, want a temporary error of type TypeSpawn", exhausted, err)
+	}
+	bad := fmt.Errorf("jail identity requires a valid non-root UID and GID")
+	if err := optionsError(ctx, bad); !errors.Is(err, errors.ErrPermanent) || !errors.IsType(err, errors.TypeBadArgs) {
+		t.Errorf("optionsError(%v): got %v, want a permanent error of type TypeBadArgs", bad, err)
 	}
 }

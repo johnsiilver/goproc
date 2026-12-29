@@ -1,11 +1,14 @@
 package goproc
 
 import (
+	"bytes"
 	"reflect"
 	"testing"
 
 	"github.com/gostdlib/base/context"
 	"github.com/gostdlib/base/values/generics/promises"
+	"github.com/gostdlib/base/values/sizes"
+	"github.com/johnsiilver/goproc/errors"
 	"github.com/kylelemons/godebug/pretty"
 )
 
@@ -16,6 +19,26 @@ func (method) Fn(ctx context.Context, i int) (int, error) { return i, nil }
 func (method) Proc(ctx context.Context, _ struct{}, mailbox <-chan int) error { return nil }
 
 func chanFn(ctx context.Context, c chan int) (int, error) { return 0, nil }
+
+func nilPointerFn(ctx context.Context, in *int) (*int, error) { return in, nil }
+
+// badGob panics when it is decoded, and when it is encoded with Bad set.
+type badGob struct {
+	Bad bool
+}
+
+func (b badGob) GobEncode() ([]byte, error) {
+	if b.Bad {
+		panic("badGob: GobEncode")
+	}
+	return []byte{1}, nil
+}
+
+func (*badGob) GobDecode([]byte) error { panic("badGob: GobDecode") }
+
+func badInFn(ctx context.Context, _ badGob) (int, error) { return 0, nil }
+
+func badOutFn(ctx context.Context, bad bool) (badGob, error) { return badGob{Bad: bad}, nil }
 
 func funcOutFn(ctx context.Context, i int) (struct{ F func() }, error) {
 	return struct{ F func() }{}, nil
@@ -115,5 +138,94 @@ func TestFuncs(t *testing.T) {
 				t.Errorf("TestFuncs(%s)(%s): -want/+got:\n%s", test.name, mode, diff)
 			}
 		}
+	}
+}
+
+func TestGoPayloadRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	for _, mode := range []struct {
+		name string
+		opts []Option
+	}{
+		{name: "dedicated"},
+		{name: "shared", opts: []Option{WithShared(1)}},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			ctx, _ := newRuntime(t, mode.opts...)
+			for _, test := range []struct {
+				name string
+				size int
+			}{
+				{name: "below vectored threshold", size: 15 * sizes.KiB},
+				{name: "above vectored threshold", size: 16 * sizes.KiB}, // Gob adds framing bytes.
+				{name: "large", size: 256 * sizes.KiB},
+			} {
+				t.Run(test.name, func(t *testing.T) {
+					in := payload(test.size)
+					r := <-Go(ctx, echoFn, in)
+					if r.Err != nil {
+						t.Fatal(r.Err)
+					}
+
+					if !bytes.Equal(r.V, in) {
+						t.Errorf("Go() returned different bytes (got %d bytes, want %d)", len(r.V), len(in))
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestGoCodecPanic tests that a codec that panics fails the call with TypeCodec, in either process, and that the shared
+// worker keeps running.
+func TestGoCodecPanic(t *testing.T) {
+	t.Parallel()
+
+	ctx, _ := newRuntime(t, WithShared(1))
+	before := <-Go(ctx, pidFn, struct{}{})
+	if before.Err != nil {
+		t.Fatal(before.Err)
+	}
+	tests := []struct {
+		name string
+		call func(ctx context.Context) (any, error)
+	}{
+		{name: "encode the input", call: goOut(badInFn, badGob{Bad: true})},
+		{name: "decode the input", call: goOut(badInFn, badGob{})},
+		{name: "encode the output", call: goOut(badOutFn, true)},
+		{name: "decode the output", call: goOut(badOutFn, false)},
+	}
+	for _, test := range tests {
+		if _, err := test.call(ctx); !errors.IsType(err, errors.TypeCodec) {
+			t.Errorf("TestGoCodecPanic(%s): got err == %v, want TypeCodec", test.name, err)
+		}
+	}
+	after := <-Go(ctx, pidFn, struct{}{})
+	if after.Err != nil || after.V != before.V {
+		t.Errorf("TestGoCodecPanic: shared worker: got (%d, %v), want (%d, nil)", after.V, after.Err, before.V)
+	}
+}
+
+func TestGoRoundTripsNilPointer(t *testing.T) {
+	ctx, _ := newRuntime(t, WithShared(1))
+	r := <-Go(ctx, nilPointerFn, (*int)(nil))
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	if r.V != nil {
+		t.Fatalf("nil pointer round trip = %v, want nil", r.V)
+	}
+}
+
+func TestStreamRejectsNilInput(t *testing.T) {
+	ctx, _ := newRuntime(t)
+
+	var responses []promises.Response[int]
+	for r := range Stream(ctx, doubleFn, nil) {
+		responses = append(responses, r)
+	}
+	if len(responses) != 1 || !errors.IsType(responses[0].Err, errors.TypeBadArgs) {
+		t.Fatalf("Stream(nil input) = %+v, want one TypeBadArgs response", responses)
 	}
 }

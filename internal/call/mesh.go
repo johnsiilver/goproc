@@ -11,14 +11,36 @@ import (
 
 	"github.com/johnsiilver/goproc/errors"
 	"github.com/johnsiilver/goproc/internal/sock"
+	"github.com/johnsiilver/goproc/internal/target"
 	"github.com/johnsiilver/goproc/internal/wire"
+	"github.com/johnsiilver/goproc/transport"
 )
 
 // Router provides the sessions with nodes that streams are opened on.
 type Router interface {
-	// Node returns a session with the node with this ID. The error is an errors.Error, of type errors.TypeNoProc if
+	// Route returns a session with the node with this ID. The error is an errors.Error, of type errors.TypeNoProc if
 	// there is no such node.
-	Node(ctx context.Context, id uint64) (*sock.Session, error)
+	Route(ctx context.Context, id uint64) (NodeSession, error)
+}
+
+// NodeSession opens streams to a node, directly or through the spawner.
+type NodeSession interface {
+	Open(context.Context) (*wire.Conn, error)
+	Closed() bool
+	Done() <-chan struct{}
+}
+
+// roleOpener is a NodeSession that must be told what a stream is for to open it, such as one routed by the parent.
+type roleOpener interface {
+	OpenRole(ctx context.Context, role wire.Role) (*wire.Conn, error)
+}
+
+// openStream opens a stream of sess whose Hello will be of role.
+func openStream(ctx context.Context, sess NodeSession, role wire.Role) (*wire.Conn, error) {
+	if r, ok := sess.(roleOpener); ok {
+		return r.OpenRole(ctx, role)
+	}
+	return sess.Open(ctx)
 }
 
 // MeshArgs are the arguments to NewMesh().
@@ -33,6 +55,17 @@ type MeshArgs struct {
 	Exe string
 	// Timeout limits how long it takes to set up a session with another node.
 	Timeout time.Duration
+	// Mux starts sessions with other nodes. nil is the default transport.
+	Mux transport.Mux
+}
+
+// mux returns the Mux, which is never nil, as nil would make DialSession use the one of the Welcome of the other node.
+func (a MeshArgs) mux() transport.Mux {
+	if a.Mux == nil {
+		m, _ := sock.MuxOf(target.Type{})
+		return m
+	}
+	return a.Mux
 }
 
 func (a MeshArgs) validate() error {
@@ -65,7 +98,12 @@ func NewMesh(ctx context.Context, args MeshArgs) (*Mesh, error) {
 	return &Mesh{args: args, ctx: context.WithoutCancel(ctx), sessions: map[uint64]*sock.Session{}}, nil
 }
 
-// Node implements Router.
+// Route implements Router.
+func (m *Mesh) Route(ctx context.Context, id uint64) (NodeSession, error) {
+	return m.Node(ctx, id)
+}
+
+// Node returns a direct session to the node.
 func (m *Mesh) Node(ctx context.Context, id uint64) (*sock.Session, error) {
 	if s, ok := m.session(id); ok {
 		return s, nil
@@ -107,13 +145,16 @@ func (m *Mesh) dial(id uint64) (*sock.Session, error) {
 	ctx, cancel := context.WithTimeout(m.ctx, m.args.Timeout)
 	defer cancel()
 	pre := wire.Preface{Token: m.args.Token, Role: wire.RolePeer, NodeID: m.args.NodeID, Exe: m.args.Exe}
-	s, _, err := sock.DialSession(ctx, sock.Node(m.args.Dir, id), pre)
+	s, _, err := sock.DialSession(ctx, sock.Node(m.args.Dir, id), pre, m.args.mux())
 	switch {
 	case err == nil:
 	case errors.Is(err, fs.ErrNotExist): // The socket of a process is removed when it ends.
 		return nil, errors.E(m.ctx, errors.CatProcess, errors.TypeNoProc, fmt.Errorf("node %d does not exist", id))
 	default:
-		// A refusal is already an errors.Error, which errors.E() keeps as it is.
+		// A refusal from the node is already an errors.Error, and keeps its type.
+		if refusal, ok := err.(errors.Error); ok {
+			return nil, refusal
+		}
 		return nil, errors.E(m.ctx, errors.CatProcess, errors.TypeNodeDown, fmt.Errorf("could not reach node %d: %w", id, err))
 	}
 

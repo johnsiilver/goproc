@@ -17,11 +17,12 @@ func _() {
 	_ = x[ExitAbandoned-6]
 	_ = x[ExitNodeDown-7]
 	_ = x[ExitNoProc-8]
+	_ = x[ExitMonitorFailed-9]
 }
 
-const _ExitKind_name = "UnknownNormalErrorPanicStoppedKilledAbandonedNodeDownNoProc"
+const _ExitKind_name = "UnknownNormalErrorPanicStoppedKilledAbandonedNodeDownNoProcMonitorFailed"
 
-var _ExitKind_index = [...]uint8{0, 7, 13, 18, 23, 30, 36, 45, 53, 59}
+var _ExitKind_index = [...]uint8{0, 7, 13, 18, 23, 30, 36, 45, 53, 59, 72}
 
 func (i ExitKind) String() string {
 	idx := int(i) - 0

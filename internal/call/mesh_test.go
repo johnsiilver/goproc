@@ -2,6 +2,7 @@ package call
 
 import (
 	"testing"
+	"time"
 
 	"github.com/gostdlib/base/concurrency/sync"
 	"github.com/gostdlib/base/context"
@@ -84,7 +85,7 @@ func TestNode(t *testing.T) {
 			t.Errorf("TestNode(%s): got err == %s, want err == nil", test.name, err)
 			continue
 		case err != nil:
-			// Peers.Stop() (isGone) and Pid.Monitor() treat a node that does not exist as an actor that is gone.
+			// Peers.Stop() and Pid.Monitor() treat a missing node as an actor that is gone.
 			if test.wantNoProc && !errors.IsType(err, errors.TypeNoProc) {
 				t.Errorf("TestNode(%s): got err == %s, want errors.TypeNoProc", test.name, err)
 			}
@@ -130,5 +131,34 @@ func TestNodeConcurrent(t *testing.T) {
 	}
 	if sessions, _, _, _ := f.stats(); sessions != 1 {
 		t.Errorf("TestNodeConcurrent: got %d sessions, want 1", sessions)
+	}
+}
+
+func TestNodeKeepsRefusalType(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Attach(t.Context())
+	_, m, dir := newPeers(t, ctx)
+	ln, err := sock.Listen(sock.Node(dir, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		if _, err := conn.Preface(time.Now().Add(10 * time.Second)); err != nil {
+			conn.Close()
+			return
+		}
+		mismatch := errors.E(ctx, errors.CatProcess, errors.TypeExecutableMismatch, errors.Permanent(errors.New("other executable")))
+		conn.Refuse(mismatch)
+	}()
+
+	_, err = m.Node(ctx, 1)
+	if !errors.IsType(err, errors.TypeExecutableMismatch) {
+		t.Fatalf("Node() after a refusal = %v, want TypeExecutableMismatch", err)
 	}
 }

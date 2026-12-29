@@ -30,6 +30,8 @@ type fakeNode struct {
 	streams  int
 	open     int
 	msgs     []string
+	// silenced receives when a "silent" message was not answered.
+	silenced chan struct{}
 }
 
 // newFakeNode starts a fakeNode that is node id in dir and admits sessions with token.
@@ -40,7 +42,7 @@ func newFakeNode(t *testing.T, ctx context.Context, dir string, id uint64, token
 	if err != nil {
 		t.Fatalf("newFakeNode: got err == %s, want err == nil", err)
 	}
-	f := &fakeNode{token: token}
+	f := &fakeNode{token: token, silenced: make(chan struct{}, 1)}
 	pool := context.Pool(ctx).Default()
 	pool.Submit(
 		ctx,
@@ -73,7 +75,7 @@ func (f *fakeNode) admit(ctx context.Context, conn *sock.Conn) {
 	// follows the admission always finds the session to close.
 	f.mu.Lock()
 	f.admitted++
-	sess, err := conn.Admit(ctx, wire.Welcome{})
+	sess, err := conn.Admit(ctx, wire.Welcome{}, nil)
 	if err != nil {
 		f.mu.Unlock()
 		return
@@ -114,6 +116,10 @@ func (f *fakeNode) serve(c *wire.Conn) {
 		case "refuse":
 			ack = wire.NewAck(errors.New("refused"))
 		case "silent":
+			select {
+			case f.silenced <- struct{}{}:
+			default:
+			}
 			continue
 		case "hangup":
 			c.Reset()
@@ -159,7 +165,7 @@ func (f *fakeNode) waitOpen(t *testing.T, name string, n int) {
 }
 
 // waitClosed waits until s has ended.
-func waitClosed(t *testing.T, name string, s *sock.Session) {
+func waitClosed(t *testing.T, name string, s NodeSession) {
 	t.Helper()
 
 	select {
@@ -230,7 +236,7 @@ func newFakeSpawner(t *testing.T, ctx context.Context) (*fakeSpawner, *sock.Sess
 				conn.Close()
 				return
 			}
-			sess, err := conn.Admit(ctx, wire.Welcome{})
+			sess, err := conn.Admit(ctx, wire.Welcome{}, nil)
 			if err != nil {
 				return
 			}
@@ -239,7 +245,7 @@ func newFakeSpawner(t *testing.T, ctx context.Context) (*fakeSpawner, *sock.Sess
 		},
 	)
 
-	root, _, err := sock.DialSession(ctx, sock.Spawner(dir), wire.Preface{Token: testToken, Role: wire.RoleNode, NodeID: 7, Exe: "exe"})
+	root, _, err := sock.DialSession(ctx, sock.Spawner(dir), wire.Preface{Token: testToken, Role: wire.RoleNode, NodeID: 7, Exe: "exe"}, nil)
 	if err != nil {
 		t.Fatalf("newFakeSpawner: got err == %s, want err == nil", err)
 	}

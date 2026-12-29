@@ -23,7 +23,7 @@ const (
 	ExitError ExitKind = 2 // Error
 	// ExitPanic means the function panicked.
 	ExitPanic ExitKind = 3 // Panic
-	// ExitStopped means the function returned after being asked to.
+	// ExitStopped means the function returned or panicked after being asked to.
 	ExitStopped ExitKind = 4 // Stopped
 	// ExitKilled means the function did not return after being asked to, so its OS process was killed.
 	ExitKilled ExitKind = 5 // Killed
@@ -33,6 +33,8 @@ const (
 	ExitNodeDown ExitKind = 7 // NodeDown
 	// ExitNoProc means the actor was already gone.
 	ExitNoProc ExitKind = 8 // NoProc
+	// ExitMonitorFailed means that the watch ended without confirming that the actor ended.
+	ExitMonitorFailed ExitKind = 9 // MonitorFailed
 )
 
 //go:generate go tool github.com/gostdlib/base/values/generators/stringer -type=Relation -linecomment
@@ -51,6 +53,8 @@ const (
 
 // Addr identifies an actor.
 type Addr struct {
+	// Runtime distinguishes addresses whose node and actor IDs overlap in other runtimes.
+	Runtime string
 	// Func is the name of the function the actor runs.
 	Func string
 	// Msg is the type of the messages the actor receives. A name alone does not tell types apart, as two types can have
@@ -93,16 +97,24 @@ func (a Ack) Error(ctx context.Context) error {
 
 // Registration tells the spawner about an actor.
 type Registration struct {
+	// Pending is sent by the target worker before it returns Started to the caller.
+	Pending bool
 	// Addr identifies the actor.
 	Addr Addr
 	// Name is the name that it can be looked up with. Empty if it has none.
 	Name string
+	// Owner is set only for a supervised lifetime (WithOwner).
+	Owner Addr
+	// Lease is the lease of the process that the actor was started with, which the registration must name as well.
+	Lease uint64
 }
 
 // Lookup asks for the actor with a name.
 type Lookup struct {
 	// Name is the name.
 	Name string
+	// Jail selects the policy of the name. Empty means the caller's policy.
+	Jail string
 }
 
 // Found answers Lookup.
@@ -111,6 +123,8 @@ type Found struct {
 	Addr Addr
 	// OK is true if there is one.
 	OK bool
+	// Ack reports a rejected lookup.
+	Ack Ack
 }
 
 // Start starts an actor.
@@ -129,6 +143,8 @@ type Start struct {
 	Relation Relation
 	// Origin describes the request that the caller is working on.
 	Origin Origin
+	// Lease is the lease of the process that the caller holds. Only the holder of it can register the actor.
+	Lease uint64
 
 	received
 }

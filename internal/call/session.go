@@ -23,6 +23,10 @@ type Args struct {
 	CancelGrace time.Duration
 	// Nested is true if this process is itself a node.
 	Nested bool
+	// Stream is true if the session can sit idle between items.
+	Stream bool
+	// Jail selects the worker policy. Empty means the default or inherited policy.
+	Jail string
 }
 
 func (a Args) validate() error {
@@ -57,18 +61,25 @@ func Start(ctx context.Context, args Args) (*Session, error) {
 		return nil, Canceled(ctx)
 	}
 
-	lease, err := args.Leaser.Lease(ctx)
+	lease, err := args.Leaser.LeaseCall(ctx, args.Jail, args.Nested, args.Stream)
 	if err != nil {
 		return nil, err
 	}
 
 	s := &Session{ctx: ctx, lease: lease, stop: func() bool { return true }}
-	sess, err := args.Router.Node(ctx, lease.Node())
+	sess, err := args.Router.Route(ctx, lease.Node())
 	if err != nil {
 		return nil, s.broken(err)
 	}
-	s.conn, err = sess.Open(ctx)
+	s.conn, err = openStream(ctx, sess, wire.RoleSession)
 	if err != nil {
+		if refusal, ok := err.(relayRefusal); ok {
+			if errors.IsType(refusal.error, errors.TypeNoProc) || errors.IsType(refusal.error, errors.TypeNodeDown) {
+				return nil, s.broken(refusal.error)
+			}
+			s.end(wire.OutcomeDone)
+			return nil, refusal.error
+		}
 		return nil, s.broken(err)
 	}
 
@@ -85,7 +96,7 @@ func Start(ctx context.Context, args Args) (*Session, error) {
 	if err := s.conn.Queue(wire.Hello{Role: wire.RoleSession}); err != nil {
 		return nil, s.broken(err)
 	}
-	open := wire.Open{Func: args.Func, Origin: wire.NewOrigin(ctx), Nested: args.Nested}
+	open := wire.Open{Func: args.Func, Origin: wire.NewOrigin(ctx), Nested: args.Nested, Lease: lease.ID()}
 	if d, ok := ctx.Deadline(); ok {
 		open.Deadline = d
 	}
@@ -97,9 +108,13 @@ func Start(ctx context.Context, args Args) (*Session, error) {
 
 // Do runs the function on an encoded input. If final is true, the session has ended and Do() cannot be called again.
 // Unless there is an error, out.Payload is the encoded output: call out.Release() when done with it. in is not used
-// anymore once Do returns.
-func (s *Session) Do(in []byte) (out wire.Result, final bool, err error) {
-	if err := s.conn.Send(wire.Item{Payload: in}); err != nil {
+// anymore once Do returns. A large vectored send may take ownership of in.
+func (s *Session) Do(in *wire.Buf) (out wire.Result, final bool, err error) {
+	if s.ctx.Err() != nil {
+		s.end(wire.OutcomeDone)
+		return wire.Result{}, true, Canceled(s.ctx)
+	}
+	if err := s.conn.SendBuf(wire.Item{}, in); err != nil {
 		return wire.Result{}, true, s.broken(err)
 	}
 	r, err := s.conn.Recv[wire.Result]()
@@ -118,6 +133,10 @@ func (s *Session) broken(err error) error {
 	if s.ctx.Err() != nil {
 		s.end(wire.OutcomeAbandoned)
 		return Canceled(s.ctx)
+	}
+	if wire.LocalFrameError(err) {
+		s.end(wire.OutcomeDone)
+		return errors.E(s.ctx, errors.CatRequest, errors.TypeCodec, errors.Permanent(err))
 	}
 	if exit := s.end(wire.OutcomeLost); exit != "" {
 		return errors.E(s.ctx, errors.CatProcess, errors.TypeNodeDown, fmt.Errorf("the process running the function died: %s", exit))

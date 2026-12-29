@@ -15,6 +15,10 @@ func _() {
 	_ = x[RoleRegister-4]
 	_ = x[RoleEnded-5]
 	_ = x[RoleLookup-6]
+	_ = x[RoleRoute-7]
+	_ = x[RoleWaitOwned-8]
+	_ = x[RoleRunning-9]
+	_ = x[RoleKill-10]
 	_ = x[RoleSession-20]
 	_ = x[RoleStart-21]
 	_ = x[RoleDeliver-22]
@@ -25,18 +29,18 @@ func _() {
 }
 
 const (
-	_Role_name_0 = "UnknownNodeLeaseWatchRegisterEndedLookup"
+	_Role_name_0 = "UnknownNodeLeaseWatchRegisterEndedLookupRouteWaitOwnedRunningKill"
 	_Role_name_1 = "SessionStartDeliverMonitorLinkReplyPeer"
 )
 
 var (
-	_Role_index_0 = [...]uint8{0, 7, 11, 16, 21, 29, 34, 40}
+	_Role_index_0 = [...]uint8{0, 7, 11, 16, 21, 29, 34, 40, 45, 54, 61, 65}
 	_Role_index_1 = [...]uint8{0, 7, 12, 19, 26, 30, 35, 39}
 )
 
 func (i Role) String() string {
 	switch {
-	case i <= 6:
+	case i <= 10:
 		return _Role_name_0[_Role_index_0[i]:_Role_index_0[i+1]]
 	case 20 <= i && i <= 26:
 		i -= 20

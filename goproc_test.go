@@ -3,6 +3,8 @@ package goproc
 import (
 	"bufio"
 	"fmt"
+	"math"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,11 +26,16 @@ import (
 // envParent makes the test binary act as a program that uses goproc and then dies. See TestParentDeath.
 const envParent = "GOPROC_TEST_PARENT"
 
+// testPrograms are what the test binary acts as instead of running the tests when their environment variable is set.
+var testPrograms = map[string]func(){envParent: dyingParent}
+
 func TestMain(m *testing.M) {
 	Main()
 
-	if os.Getenv(envParent) != "" {
-		dyingParent()
+	for env, program := range testPrograms {
+		if os.Getenv(env) != "" {
+			program()
+		}
 	}
 	os.Exit(m.Run())
 }
@@ -75,6 +82,28 @@ func pidFn(ctx context.Context, _ struct{}) (int, error) { return os.Getpid(), n
 func argv0Fn(ctx context.Context, _ struct{}) (string, error) { return os.Args[0], nil }
 
 func lenFn(ctx context.Context, s string) (int, error) { return len(s), nil }
+
+func stringFn(_ context.Context, n int) (string, error) { return strings.Repeat("x", n), nil }
+
+func sleeperFn(_ context.Context, _ struct{}) (string, error) {
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		return "", err
+	}
+	defer listener.Close()
+	file, err := listener.File()
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+
+	cmd := exec.Command("/bin/sleep", "30")
+	cmd.ExtraFiles = []*os.File{file}
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	return listener.Addr().String(), nil
+}
 
 func nothingFn(ctx context.Context, _ struct{}) (struct{}, error) { return struct{}{}, nil }
 
@@ -134,6 +163,17 @@ func ignoresCtxFn(ctx context.Context, file string) (int, error) {
 		return 0, err
 	}
 	select {}
+}
+
+func returnsLateFn(_ context.Context, addr string) (int, error) {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	var release [1]byte
+	_, err = conn.Read(release[:])
+	return 0, err
 }
 
 // nestedExitFn calls a function in another process that exits that process.
@@ -362,10 +402,10 @@ func TestGo(t *testing.T) {
 			wantIs:  []func(ctx context.Context) error{is(errors.CatProcess, errors.TypeNodeDown)},
 		},
 		{
-			name:    "Error: the output cannot be encoded",
+			name:    "Error: top-level interface outputs are rejected",
 			call:    func(ctx context.Context) (any, error) { r := <-Go(ctx, badOutputFn, struct{}{}); return r.V, r.Err },
 			wantErr: true,
-			wantIs:  []func(ctx context.Context) error{is(errors.CatRequest, errors.TypeCodec)},
+			wantIs:  []func(ctx context.Context) error{is(errors.CatRequest, errors.TypeBadArgs)},
 		},
 		{
 			name: "Error: the Context has no Runtime",
@@ -501,6 +541,24 @@ func TestGoNestedCallerDeath(t *testing.T) {
 	eventually(t, "the process that ran ignoresCtxFn to be killed", func() bool { return !alive(pid) })
 }
 
+func TestGoCleansUpProcessGroupOnExit(t *testing.T) {
+	t.Parallel()
+
+	ctx, _ := newRuntime(t)
+	r := <-Go(ctx, sleeperFn, struct{}{})
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	eventually(t, "the descendant to release its listening socket", func() bool {
+		l, err := net.Listen("tcp4", r.V)
+		if err != nil {
+			return false
+		}
+		l.Close()
+		return true
+	})
+}
+
 func TestGoMaxConcurrent(t *testing.T) {
 	t.Parallel()
 
@@ -596,6 +654,118 @@ func TestGoCancelWaiting(t *testing.T) {
 	}
 	if _, err := os.Stat(dir + "/waiting"); err == nil {
 		t.Errorf("TestGoCancelWaiting: the cancelled function ran, want it never to run")
+	}
+}
+
+func TestGoAbandonedLimitedCallRecyclesWorker(t *testing.T) {
+	t.Parallel()
+
+	base, _ := newRuntime(t, WithShared(1), WithMaxConcurrent(2), WithCancelGrace(100*time.Millisecond))
+	ctx, cancel := context.WithCancel(base)
+	file := t.TempDir() + "/worker"
+	abandoned := Go(ctx, ignoresCtxFn, file)
+	pid := announced(t, file)
+	cancel()
+	if r := <-abandoned; !errors.Is(r.Err, context.Canceled) {
+		t.Fatalf("abandoned call: got err %v, want context.Canceled", r.Err)
+	}
+	if r := <-Go(base, pidFn, struct{}{}); r.Err != nil || r.V == pid {
+		t.Fatalf("next call = (%d, %v), want a replacement for pid %d", r.V, r.Err, pid)
+	}
+}
+
+func TestGoReclaimsSlotWhenAbandonedCallReturns(t *testing.T) {
+	t.Parallel()
+
+	base, _ := newRuntime(t, WithShared(1), WithMaxConcurrent(1), WithCancelGrace(100*time.Millisecond))
+	actor := mustSpawn(t, base)
+	before := <-actor.Ask(base, osPid)
+	if before.Err != nil {
+		t.Fatal(before.Err)
+	}
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if err := ln.SetDeadline(time.Now().Add(20 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(base)
+	defer cancel()
+	pending := Go(ctx, returnsLateFn, ln.Addr().String())
+	conn, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	cancel()
+	if r := <-pending; !errors.Is(r.Err, context.Canceled) {
+		t.Fatalf("abandoned call: got err %v, want context.Canceled", r.Err)
+	}
+	if _, err := conn.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	check, stop := context.WithTimeout(base, 5*time.Second)
+	defer stop()
+	if r := <-Go(check, pidFn, struct{}{}); r.Err != nil || r.V != before.V {
+		t.Fatalf("call after late completion = (%d, %v), want existing pid %d", r.V, r.Err, before.V)
+	}
+}
+
+func TestWorkerRecyclingPreservesLastActorExit(t *testing.T) {
+	t.Parallel()
+
+	base, _ := newRuntime(t, WithShared(1), WithMaxConcurrent(1), WithCancelGrace(100*time.Millisecond))
+	ctx, stop := context.WithTimeout(base, 20*time.Second)
+	defer stop()
+	actor, exit, err := SpawnMonitor(ctx, workerFn, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	callCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	file := t.TempDir() + "/worker"
+	abandoned := Go(callCtx, ignoresCtxFn, file)
+	pid := announced(t, file)
+	cancel()
+	if r := <-abandoned; !errors.Is(r.Err, context.Canceled) {
+		t.Fatalf("abandoned call: got err %v, want context.Canceled", r.Err)
+	}
+	if err := actor.Send(ctx, command{End: "return"}); err != nil {
+		t.Fatal(err)
+	}
+	if e, ok := <-exit; !ok || e.Kind != ExitNormal {
+		t.Fatalf("last actor exit = (%v, %v), want ExitNormal", e, ok)
+	}
+	if r := <-Go(ctx, pidFn, struct{}{}); r.Err != nil || r.V == pid {
+		t.Fatalf("next call = (%d, %v), want a replacement for pid %d", r.V, r.Err, pid)
+	}
+}
+
+func TestIdleStreamDoesNotHoldExecutionSlot(t *testing.T) {
+	t.Parallel()
+
+	base, _ := newRuntime(t, WithShared(1), WithMaxConcurrent(1))
+	if r := <-Go(base, doubleFn, 1); r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	ctx, cancel := context.WithTimeout(base, 20*time.Second)
+	defer cancel()
+	in := make(chan int, 1)
+	defer close(in)
+	in <- 2
+	out := Stream(ctx, doubleFn, in)
+	if r := <-out; r.Err != nil || r.V != 4 {
+		t.Fatalf("first stream item = (%d, %v), want (4, nil)", r.V, r.Err)
+	}
+	r := <-Go(ctx, doubleFn, 3)
+	if r.Err != nil || r.V != 6 {
+		t.Fatalf("call while stream is idle = (%d, %v), want (6, nil)", r.V, r.Err)
+	}
+	in <- r.V
+	if r := <-out; r.Err != nil || r.V != 12 {
+		t.Fatalf("second stream item = (%d, %v), want (12, nil)", r.V, r.Err)
 	}
 }
 
@@ -702,6 +872,154 @@ func TestStreamCancel(t *testing.T) {
 	}
 }
 
+// TestStreamEndsWithErrorWhenReadSlowly checks that a stream whose Context ends while a Response waits to be read still
+// ends with an error: without one, it looks as if every input was handled.
+func TestStreamEndsWithErrorWhenReadSlowly(t *testing.T) {
+	t.Parallel()
+
+	base, _ := newRuntime(t)
+	for range 3 {
+		in := make(chan int, 100)
+		for i := range 100 {
+			in <- i
+		}
+		close(in)
+		ctx, cancel := context.WithTimeout(base, 500*time.Millisecond)
+		var got []error
+		for r := range Stream(ctx, doubleFn, in) {
+			got = append(got, r.Err)
+			time.Sleep(50 * time.Millisecond)
+		}
+		cancel()
+		if len(got) == 100 {
+			continue // Every input was handled before the Context ended.
+		}
+		if got[len(got)-1] == nil {
+			t.Errorf("TestStreamEndsWithErrorWhenReadSlowly: %d of 100 Responses, the last without an error", len(got))
+		}
+	}
+}
+
+func waitCtxFn(ctx context.Context, n int) (int, error) {
+	<-ctx.Done()
+	return n, ctx.Err()
+}
+
+// TestCallDeadlineIsReportedAsSuch checks that a function that returns the error of its Context when the deadline of the
+// call passes gives context.DeadlineExceeded, not context.Canceled: the end of the call at the deadline must not look
+// like a cancellation to the function.
+func TestCallDeadlineIsReportedAsSuch(t *testing.T) {
+	t.Parallel()
+
+	for _, options := range [][]Option{nil, {WithShared(2)}} {
+		base, _ := newRuntime(t, options...)
+		canceled := 0
+		for i := range 60 {
+			ctx, cancel := context.WithTimeout(base, 30*time.Millisecond)
+			r := <-Go(ctx, waitCtxFn, i)
+			cancel()
+			if r.Err == nil {
+				t.Fatalf("Go(waitCtxFn) with a deadline: got err == nil")
+			}
+			if !errors.Is(r.Err, context.DeadlineExceeded) {
+				canceled++
+				if canceled == 1 {
+					t.Logf("first: %v", r.Err)
+				}
+			}
+		}
+		if canceled > 0 {
+			t.Errorf("TestCallDeadlineIsReportedAsSuch(%v): %d of 60 calls did not report context.DeadlineExceeded", options, canceled)
+		}
+	}
+}
+
+func TestOversizedCallPayloads(t *testing.T) {
+	ctx, _ := newRuntime(t, WithShared(1))
+	const oversized = 64 << 20 // The string plus its codec overhead exceeds the wire limit.
+	s := strings.Repeat("x", oversized)
+	check := func(err error) {
+		t.Helper()
+		if !errors.IsType(err, errors.TypeCodec) || !errors.Is(err, errors.ErrPermanent) {
+			t.Fatalf("got %v, want a permanent codec error", err)
+		}
+	}
+	check((<-Go(ctx, lenFn, s)).Err)
+
+	in := make(chan string, 2)
+	in <- s
+	in <- "ok"
+	close(in)
+	out := Stream(ctx, lenFn, in)
+	check((<-out).Err)
+	if r := <-out; r.Err != nil || r.V != 2 {
+		t.Fatalf("valid input after oversized input: got (%d, %v)", r.V, r.Err)
+	}
+	if _, ok := <-out; ok {
+		t.Fatal("unexpected extra response")
+	}
+
+	sizes := make(chan int, 2)
+	sizes <- oversized
+	sizes <- 64 << 10 // Exercise a successful vectored result on the same stream.
+	close(sizes)
+	results := Stream(ctx, stringFn, sizes)
+	check((<-results).Err)
+	if r := <-results; r.Err != nil || r.V != strings.Repeat("x", 64<<10) {
+		t.Fatalf("valid result after oversized result: got %d bytes, %v", len(r.V), r.Err)
+	}
+	if _, ok := <-results; ok {
+		t.Fatal("unexpected extra response")
+	}
+}
+
+func TestPidCannotCrossRuntimeInstances(t *testing.T) {
+	firstCtx, _ := newRuntime(t, WithShared(1))
+	secondCtx, _ := newRuntime(t, WithShared(1))
+	pid, err := Spawn(firstCtx, workerFn, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pid.Send(secondCtx, command{Append: 1}); !errors.IsType(err, errors.TypeBadArgs) {
+		t.Fatalf("Send() with another Runtime = %v, want BadArgs", err)
+	}
+	other, err := Spawn(secondCtx, workerFn, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	monitor, err := pid.Monitor(secondCtx)
+	if monitor != nil || !errors.IsType(err, errors.TypeBadArgs) {
+		t.Fatalf("Monitor() with another Runtime = (%v, %v), want no monitor and BadArgs", monitor, err)
+	}
+	if err := pid.Stop(secondCtx); !errors.IsType(err, errors.TypeBadArgs) {
+		t.Fatalf("Stop() with another Runtime = %v, want BadArgs", err)
+	}
+	if !isRunning(secondCtx, other) {
+		t.Fatal("foreign PID stopped the actor in the second Runtime")
+	}
+	linker, err := Spawn(secondCtx, attemptsLinkFn, pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := <-linker.Ask(secondCtx, func(reply ReplyTo[bool]) ReplyTo[bool] { return reply }); r.Err != nil || !r.V {
+		t.Fatalf("Link() with another Runtime = (%t, %v), want BadArgs from the linking actor", r.V, r.Err)
+	}
+}
+
+func TestGoSnapshotsInputBeforeReturning(t *testing.T) {
+	ctx, _ := newRuntime(t, WithShared(1))
+	in := []byte("before")
+	result := Go(ctx, echoFn, in)
+	copy(in, "after!")
+	got := <-result
+	if got.Err != nil {
+		t.Fatal(got.Err)
+	}
+	if string(got.V) != "before" {
+		t.Fatalf("Go() observed post-return input mutation: %q", got.V)
+	}
+}
+
 func TestClose(t *testing.T) {
 	t.Parallel()
 
@@ -770,13 +1088,33 @@ func TestParentDeath(t *testing.T) {
 		t.Fatalf("TestParentDeath: got err == %s, want err == nil", err)
 	}
 
+	// A worker that had already crashed can leave its socket behind.
+	if err := os.WriteFile(filepath.Join(string(dir), "n999999.sock"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
 	cmd.Process.Kill()
 	for s := bufio.NewScanner(stderr); s.Scan(); { // Ends once the child is gone too, as it has the same stderr.
 	}
 	cmd.Wait()
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("TestParentDeath: worker took %v to exit with a stale socket present", elapsed)
+	}
 	eventually(t, "process to be gone", func() bool { return !alive(p) })
 	if _, err := os.Stat(string(dir)); !os.IsNotExist(err) {
 		t.Errorf("TestParentDeath: socket directory: got err == %v, want it to not exist", err)
+	}
+}
+
+func TestEmptySocketDirIgnoresWorkingDirectory(t *testing.T) {
+	// The working directory is process-wide.
+	dir := filepath.Join(t.TempDir(), strings.Repeat("x", 120))
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	if opts, err := WithSocketDir("")(options{SocketDir: "/tmp"}); err != nil || opts.SocketDir != "" {
+		t.Fatalf("WithSocketDir(\"\") = (%q, %v), want the default", opts.SocketDir, err)
 	}
 }
 
@@ -813,6 +1151,9 @@ func TestNew(t *testing.T) {
 		{name: "Error: WithPrewarm with WithShared", options: []Option{WithShared(1), WithPrewarm(1)}, wantErr: true},
 		{name: "Error: WithCancelGrace is 0", options: []Option{WithCancelGrace(0)}, wantErr: true},
 		{name: "Error: WithStartTimeout is 0", options: []Option{WithStartTimeout(0)}, wantErr: true},
+		// Sums of them, such as the grace plus the start timeout, would overflow.
+		{name: "Error: WithCancelGrace is over a year", options: []Option{WithCancelGrace(math.MaxInt64)}, wantErr: true},
+		{name: "Error: WithStartTimeout is over a year", options: []Option{WithStartTimeout(math.MaxInt64)}, wantErr: true},
 		{name: "Error: WithSocketDir does not exist", options: []Option{WithSocketDir("/does/not/exist")}, wantErr: true},
 		{name: "Error: WithSocketDir is too long", options: []Option{WithSocketDir(longDir)}, wantErr: true},
 		{name: "Error: WithSocketDir is not a directory", options: []Option{WithSocketDir(notDir)}, wantErr: true},

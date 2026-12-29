@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/gostdlib/base/context"
+	"github.com/gostdlib/base/values/chans"
 )
 
 // These benchmarks measure calls that a child process makes, which is where nested calls and actor-to-actor messages
@@ -33,13 +34,7 @@ type askLoop struct {
 // askerFn runs the askLoops it receives.
 func askerFn(ctx context.Context, _ struct{}, mailbox <-chan askLoop) error {
 	ask := askEcho(payload(64))
-	for {
-		var m askLoop
-		select {
-		case <-ctx.Done():
-			return nil
-		case m = <-mailbox:
-		}
+	for m := range chans.Iter(ctx, mailbox) {
 		done := 0
 		for ; done < m.N; done++ {
 			if r := <-m.Target.Ask(ctx, ask); r.Err != nil {
@@ -50,6 +45,7 @@ func askerFn(ctx context.Context, _ struct{}, mailbox <-chan askLoop) error {
 			return err
 		}
 	}
+	return nil
 }
 
 // BenchmarkNestedGo measures Go from a child process to a shared process: a lease from the spawner in the original

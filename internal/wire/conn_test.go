@@ -2,6 +2,8 @@ package wire_test
 
 import (
 	"bytes"
+	"encoding/binary"
+	"encoding/gob"
 	"net"
 	"os"
 	"syscall"
@@ -12,10 +14,12 @@ import (
 	"github.com/gostdlib/base/values/sizes"
 	"github.com/kylelemons/godebug/pretty"
 
+	"github.com/johnsiilver/goproc/codec"
 	"github.com/johnsiilver/goproc/internal/sock"
 	"github.com/johnsiilver/goproc/internal/target"
 	"github.com/johnsiilver/goproc/internal/wire"
 	splat "github.com/johnsiilver/splat"
+	"github.com/johnsiilver/splat/transport"
 )
 
 // socketPair returns the two ends of a Unix socket pair, closed when the test ends.
@@ -111,6 +115,55 @@ func item(c *wire.Conn, want []byte) (got, error) {
 	return got{Len: len(m.Payload), Payload: bytes.Equal(m.Payload, want)}, nil
 }
 
+type queuedVector struct {
+	wire.Stream
+	queued chan transport.Vec
+}
+
+func (s queuedVector) WriteVec(v transport.Vec) error {
+	s.queued <- v.Take()
+	return nil
+}
+
+func TestSendBufTransfersOwnership(t *testing.T) {
+	stream := queuedVector{queued: make(chan transport.Vec, 1)}
+	c := wire.NewConn(stream)
+	input := data(64 * sizes.KiB)
+	buf, err := wire.Encode(codec.Gob{}, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := buf
+	sent := make(chan error, 1)
+	go func() { sent <- c.SendBuf(wire.Item{}, &buf) }()
+	var v transport.Vec
+	select {
+	case v = <-stream.queued:
+	case <-time.After(time.Second):
+		t.Fatal("send did not queue a vector")
+	}
+	defer v.Release(t.Context())
+	select {
+	case err := <-sent:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("send waited for the transport to finish writing")
+	}
+	buf.Free()
+	want, err := (codec.Gob{}).Append(nil, input)
+	if err != nil || !bytes.Equal(v.Body(), want) {
+		t.Fatalf("queued payload changed before completion: %v", err)
+	}
+	defer func() {
+		if recover() == nil {
+			t.Error("the old owner could still release the payload")
+		}
+	}()
+	stale.Free()
+}
+
 func TestConn(t *testing.T) {
 	t.Parallel()
 
@@ -175,6 +228,7 @@ func TestConn(t *testing.T) {
 				if err := c.Queue(wire.Hello{Role: wire.RoleSession}); err != nil {
 					return err
 				}
+
 				if err := c.Queue(open); err != nil {
 					return err
 				}
@@ -269,5 +323,85 @@ func TestConn(t *testing.T) {
 				t.Errorf("TestConn(%s, %s): -want/+got:\n%s", pair.name, test.name, diff)
 			}
 		}
+
+	}
+}
+
+func TestConnRejectsOversizedFrameLengths(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		headerBytes uint32
+		payload     uint64
+	}{
+		{name: "header", headerBytes: 64*1024 + 1},
+		{name: "payload", payload: 64*1024*1024 + 1},
+		{name: "payload overflows int", payload: ^uint64(0)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var prefix [12]byte
+			binary.LittleEndian.PutUint32(prefix[:4], test.headerBytes)
+			binary.LittleEndian.PutUint64(prefix[4:], test.payload)
+
+			// Write the prefix directly to the peer; its announced body is deliberately absent.
+			sender, receiver := plainPair(t)
+			if err := receiver.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sender.Stream.Write(prefix[:]); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := receiver.Recv[wire.Ack](); err == nil {
+				t.Fatal("Recv() got no error for an oversized frame length")
+			}
+		})
+	}
+}
+
+// keepCodec keeps the buffer that it decodes a []byte from.
+type keepCodec struct{ codec.Gob }
+
+func (keepCodec) UnmarshalRetained(b []byte, v any) (bool, error) {
+	*v.(*[]byte) = b
+	return true, nil
+}
+
+func TestDecodeCopiesPayloadsItDoesNotOwn(t *testing.T) {
+	// A message made in this process shares its payload with the sender, who may reuse it.
+	payload := []byte("sent")
+	var got []byte
+	if err := wire.Decode(keepCodec{}, wire.Item{Payload: payload}, &got); err != nil {
+		t.Fatalf("Decode(): got err == %s, want err == nil", err)
+	}
+	copy(payload, "XXXX")
+	if string(got) != "sent" {
+		t.Errorf("Decode(): a kept payload changed with the sender's buffer: got %q, want %q", got, "sent")
+	}
+}
+
+// TestConnRejectsSelfDescribedHeaders checks that a header that comes with the descriptions of its types is refused:
+// headers are fixed types that this process sends without them, and checking descriptions costs far more than a header.
+func TestConnRejectsSelfDescribedHeaders(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	buf.WriteByte(2) // What codec.Gob puts in front of a value that comes with its descriptions.
+	if err := gob.NewEncoder(&buf).Encode(wire.Hello{NodeID: 7}); err != nil {
+		t.Fatal(err)
+	}
+	var prefix [12]byte
+	binary.LittleEndian.PutUint32(prefix[:4], uint32(buf.Len()))
+
+	sender, receiver := plainPair(t)
+	if err := receiver.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sender.Stream.Write(append(prefix[:], buf.Bytes()...)); err != nil {
+		t.Fatal(err)
+	}
+	if h, err := receiver.Recv[wire.Hello](); err == nil {
+		t.Errorf("Recv() of a header with descriptions: got %+v, want an error", h)
 	}
 }

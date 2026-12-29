@@ -1,6 +1,9 @@
 package call
 
 import (
+	"errors"
+	"net"
+	"os"
 	"time"
 
 	"github.com/gostdlib/base/concurrency/sync"
@@ -32,6 +35,17 @@ type idleStream struct {
 	*link
 	node  uint64
 	since time.Time
+	// alive receives once watch() stops, if the stream is still usable.
+	alive chan bool
+}
+
+// watch reads from an idle stream, on which nothing is to arrive, so that a stream whose other side ended, such as one
+// to an actor that exited, is not used again. take() stops it with a deadline, which is the only way it should end.
+func watch(l *link, alive chan<- bool) {
+	var b [1]byte
+	n, err := l.Conn.Stream.Read(b[:])
+	var timeout net.Error
+	alive <- n == 0 && (errors.Is(err, os.ErrDeadlineExceeded) || errors.As(err, &timeout) && timeout.Timeout())
 }
 
 // NewPool returns a Pool without streams.
@@ -43,11 +57,14 @@ func NewPool() *Pool {
 // ended are dropped. ok is false if there are none left.
 func (p *Pool) take(ctx context.Context, node uint64) (l *link, ok bool) {
 	for {
-		l, ok = p.pop(node)
+		s, ok := p.pop(node)
 		if !ok {
 			return nil, false
 		}
-		if !l.sess.Closed() {
+		l = s.link
+		l.Conn.SetReadDeadline(time.Unix(1, 0))
+		usable := <-s.alive
+		if usable && l.Conn.SetReadDeadline(time.Time{}) == nil && !l.sess.Closed() {
 			l.bind(ctx)
 			return l, true
 		}
@@ -56,17 +73,17 @@ func (p *Pool) take(ctx context.Context, node uint64) (l *link, ok bool) {
 }
 
 // pop removes and returns the stream to a node that was used last.
-func (p *Pool) pop(node uint64) (l *link, ok bool) {
+func (p *Pool) pop(node uint64) (s idleStream, ok bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	for at := len(p.streams) - 1; at >= 0; at-- {
 		if s := p.streams[at]; s.node == node {
 			p.remove(at)
-			return s.link, true
+			return s, true
 		}
 	}
-	return nil, false
+	return idleStream{}, false
 }
 
 // put hands over a stream that has no request in progress. It is closed if it can't be kept.
@@ -92,7 +109,9 @@ func (p *Pool) put(node uint64, l *link) {
 		p.streams[0].Close()
 		p.remove(0)
 	}
-	p.streams = append(p.streams, idleStream{link: l, node: node, since: time.Now()})
+	alive := make(chan bool, 1)
+	go watch(l, alive) // Ends when the stream is taken or closed.
+	p.streams = append(p.streams, idleStream{link: l, node: node, since: time.Now(), alive: alive})
 	if p.timer == nil {
 		p.timer = time.AfterFunc(p.timeout, p.expire)
 	}

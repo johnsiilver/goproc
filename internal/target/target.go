@@ -6,9 +6,12 @@
 //
 // This depends on how the Go compiler represents functions and interfaces, which the language does not promise to keep.
 // reflect depends on the same. A wrong place for a function is caught by checking the name of the function that is
-// there, which the runtime looks up without touching the code. A wrong place for a type is not caught that way: what
-// is there is read as a type description to learn its name, so a place that holds no type description can crash the
-// process, and only a wrong type that happens to be there is reported as an error. Before using any of this, a process
+// there, which the runtime looks up without touching the code. The place of the type of a function must be one that the
+// executable lists as that of a type (see typelinks()), so that one sent by another process cannot crash this one. A
+// wrong place for any other type is not caught that way: what is there is read as a type description to learn its
+// name, so a place that holds no type description can crash the process, and only a wrong type that happens to be there
+// is reported as an error. Nothing in the executable ties a function to its type, so a process that sends a Target can
+// pair a function with the type of another one: the receiving process must trust it. Before using any of this, a process
 // must know that the other one runs the same executable, see Executable(), and a type must be one that is in the
 // executable, not one made at runtime with reflect.
 package target
@@ -20,6 +23,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/gostdlib/base/context"
@@ -89,6 +93,9 @@ func New(fn any, types ...reflect.Type) (Target, error) {
 		return Target{}, err
 	}
 	for _, t := range types {
+		if t.Kind() == reflect.Interface {
+			return Target{}, fmt.Errorf("function %s: top-level interface type %s is not supported by the configured codec", name, t)
+		}
 		if err := CheckType(t); err != nil {
 			return Target{}, fmt.Errorf("function %s: %w", name, err)
 		}
@@ -109,6 +116,9 @@ func (t Target) Func() (reflect.Value, error) {
 	if f := runtime.FuncForPC(code); f == nil || f.Entry() != code || f.Name() != t.Name {
 		return reflect.Value{}, fmt.Errorf("function %s is not where it should be", t.Name)
 	}
+	if !isLinkedType(t.Type.data()) {
+		return reflect.Value{}, fmt.Errorf("function %s: there is no function type at the place of %s", t.Name, t.Type.Name)
+	}
 	typ, err := t.Type.Resolve()
 	if err != nil {
 		return reflect.Value{}, fmt.Errorf("function %s: %w", t.Name, err)
@@ -118,6 +128,31 @@ func (t Target) Func() (reflect.Value, error) {
 	}
 	e := eface{typ: t.Type.data(), data: unsafe.Pointer(&closure{code: code})}
 	return reflect.ValueOf(*(*any)(unsafe.Pointer(&e))), nil
+}
+
+// typelinks returns where the descriptions of the types that reflect may need to find are: every type without a name
+// that is not an interface, such as every function type, in the executable. offsets[i] are relative to sections[i].
+//
+//go:linkname typelinks reflect.typelinks
+func typelinks() (sections []unsafe.Pointer, offsets [][]int32)
+
+// linkedTypes holds the place of each type that typelinks() lists.
+var linkedTypes = sync.OnceValue(func() map[unsafe.Pointer]struct{} {
+	sections, offsets := typelinks()
+	m := map[unsafe.Pointer]struct{}{}
+	for i, section := range sections {
+		for _, off := range offsets[i] {
+			m[unsafe.Add(section, off)] = struct{}{}
+		}
+	}
+	return m
+})
+
+// isLinkedType reports if p is the place of a type that typelinks() lists. Only then can what is there be read as a
+// type description: anything else could crash the process. A function type is always listed.
+func isLinkedType(p unsafe.Pointer) bool {
+	_, ok := linkedTypes()[p]
+	return ok
 }
 
 // TypeOf returns where the description of the type of v is. For an interface that is the type of what it holds.
@@ -250,7 +285,8 @@ var marshalers = []reflect.Type{
 
 // CheckType returns an error if values of type t can never cross a process boundary, because t is or contains a
 // channel, function or unsafe.Pointer. Unexported fields and types that marshal themselves are not looked into.
-// Interface types are accepted, as what they hold is not known until runtime.
+// Interface types are accepted here because they can be nested in concrete values; top-level interfaces are rejected
+// by New because a Codec.Append call cannot preserve their static type.
 func CheckType(t reflect.Type) error {
 	return checkType(t, map[reflect.Type]bool{})
 }
